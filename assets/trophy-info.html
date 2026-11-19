@@ -1,0 +1,3172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trophy Info</title>
+<link rel="icon" href="/favicon.ico">
+<style>
+:root{
+  --bg:#f6f8fc;
+  --surface:rgba(255,255,255,.96); --surface-solid:#ffffff;
+  --surface-2:#edf3fb; --control-bg:rgba(240,246,255,.90);
+  --line:rgba(31,47,78,.12); --text:#111827; --muted:#697588;
+  --accent:#1769ff; --accent-2:#0f4fc0; --danger:#d84c5b;
+  --gold:#c98f10; --green:#2e9e5b; --silver:#8b98a8; --bronze:#b06f3b; --plat:#8f7bd8;
+  --soft-shadow:0 18px 46px rgba(39,54,84,.10);
+  --modal-bg:rgba(255,255,255,.92);
+  --modal-shadow:rgba(39,54,84,.16);
+  --button-shadow:0 12px 30px rgba(23,105,255,.22);
+  --app-bg:#f6f8fc; --menu-hover-bg:rgba(23,105,255,.10);
+  --row-hover-bg:rgba(23,105,255,.06); --selected-bg:#eef4ff;
+  --bar-bg:rgba(31,47,78,.14); --backdrop:rgba(37,51,81,.35);
+  --thumb-bg:linear-gradient(145deg,#ffffff,#e8f0fc);
+  color-scheme:light;
+}
+/* dark is the default theme; html.theme-light switches back */
+html:not(.theme-light){
+  --bg:#101313;
+  --surface:rgba(25,28,28,.96); --surface-solid:#202424;
+  --surface-2:#171a1a; --control-bg:rgba(35,38,38,.90);
+  --line:rgba(240,245,240,.11); --text:#f1f0eb; --muted:#aaa8a1;
+  --accent:#2b86bd; --accent-2:#1d5f8c; --danger:#f06a78;
+  --gold:#ffcc33; --green:#4cd964; --silver:#c8d2da; --bronze:#cd8f52; --plat:#c9b6ff;
+  --soft-shadow:0 16px 38px rgba(0,0,0,.30);
+  --modal-bg:rgba(24,27,27,.98);
+  --modal-shadow:rgba(0,0,0,.45);
+  --button-shadow:0 18px 42px rgba(20,103,151,.25);
+  --app-bg:#101313; --menu-hover-bg:rgba(43,134,189,.14);
+  --row-hover-bg:rgba(42,46,46,.78); --selected-bg:rgba(48,53,53,.72);
+  --bar-bg:#2b3030; --backdrop:rgba(0,0,0,.6);
+  --thumb-bg:linear-gradient(145deg,#232727,#171a1a);
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",
+  "Avenir Next","Segoe UI",sans-serif;font-size:15px;overflow:hidden;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+/* every button shows the hand cursor, like Game Compressor
+ * (disabled overrides below set it back to default) */
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+button:focus{outline:none}
+a{color:var(--accent);text-decoration:none}
+.app{display:grid;grid-template-columns:minmax(320px,min(40vw,450px)) minmax(0,1fr);
+  height:100%;min-height:0;padding:18px;gap:18px;background:var(--app-bg)}
+.app.is-terminated{grid-template-columns:1fr;place-items:center;padding:0;gap:0}
+.app.is-terminated .sidebar,.app.is-terminated .content{display:none}
+/* ---------- sidebar ---------- */
+.sidebar{min-height:0;display:grid;grid-template-rows:auto auto 1fr;
+  border:1px solid var(--line);border-radius:28px;background:var(--surface);
+  box-shadow:var(--soft-shadow);overflow:hidden;backdrop-filter:blur(22px)}
+.sidebar-head{padding:24px 22px 16px;border-bottom:1px solid var(--line)}
+.sidebar-brand{margin:0;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
+  font-size:24px;font-weight:760;line-height:1.2}
+.brand-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;
+  align-items:stretch}
+/* header icon: fixed 100px, does not pulse when the bar/labels arrive */
+.brand-row .brand-ico{width:100px;height:100px;align-self:center;object-fit:cover;
+  border-radius:22px;background:var(--thumb-bg);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),0 10px 24px rgba(37,51,81,.12)}
+.sidebar-version{color:var(--muted);font-size:14px;font-weight:680}
+/* "by Zubastic" credit, styled like Sync Clock */
+.sidebar-brand .by{color:var(--muted);font-size:13px;font-weight:650;
+  letter-spacing:.01em;white-space:nowrap}
+.side-tools{padding:12px 12px 0;display:grid;grid-template-columns:44px 1fr;
+  gap:8px;align-items:center}
+.side-progress{padding:10px 16px 12px;border-bottom:1px solid var(--line)}
+.sidebar-head .side-progress{padding:10px 0 0;border-bottom:0}
+.side-progress .sp-title{font-size:15px;font-weight:720;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.side-progress .pct{margin-top:3px}
+.side-progress .bar{margin-top:6px}
+.side-progress.hidden{display:none}
+.game-list{min-height:0;overflow:auto;padding:12px;display:flex;
+  flex-direction:column;gap:6px}
+.game-list p{color:var(--muted);font-size:15px;margin:4px 6px}
+.side-hint{font-size:14px}
+/* GC-style game row: thumb + title/sub with percent + progress bar */
+.game-row{display:grid;grid-template-columns:54px minmax(0,1fr);gap:12px;
+  align-items:center;position:relative;width:100%;min-height:76px;
+  padding:10px 12px;border-radius:22px;cursor:pointer;text-align:left;
+  color:var(--text);transition:transform .18s ease,background .18s ease,
+  box-shadow .18s ease}
+.game-row:hover{transform:translateY(-1px);background:var(--row-hover-bg)}
+.game-row:active{transform:scale(.985)}
+.game-row.is-selected{background:var(--selected-bg);
+  box-shadow:0 14px 34px rgba(37,51,81,.12)}
+html:not(.theme-light) .game-row.is-selected{
+  box-shadow:inset 0 0 0 1px rgba(240,245,240,.075),0 12px 28px rgba(0,0,0,.22)}
+.thumb{display:grid;place-items:center;overflow:hidden;border-radius:16px;
+  width:54px;height:54px;background:var(--thumb-bg);color:var(--accent);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.20),0 10px 24px rgba(37,51,81,.12);
+  font-size:22px;position:relative}
+.thumb img{position:absolute;inset:0;width:100%;height:100%;
+  object-fit:cover;display:block}
+.thumb-fb{font-size:14px;font-weight:760;letter-spacing:.03em;
+  color:var(--accent);opacity:.85}
+.game-row:hover .thumb{transform:translateY(-1px) scale(1.04)}
+.row-main{min-width:0}
+.row-title{min-width:0;font-size:17px;font-weight:720;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.row-sub{margin-top:4px;color:var(--muted);font-size:14px}
+.row-bar{margin-top:5px;height:5px;border-radius:3px;background:var(--bar-bg);
+  overflow:hidden}
+.row-bar>div{height:100%;border-radius:3px;background:var(--green);
+  transition:width .4s ease}
+/* ---------- content ---------- */
+.content{min-width:0;min-height:0;display:grid;grid-template-rows:64px 1fr;
+  border:1px solid var(--line);border-radius:32px;background:var(--surface);
+  box-shadow:var(--soft-shadow);overflow:hidden;backdrop-filter:blur(22px)}
+.topbar{position:relative;display:flex;align-items:center;
+  justify-content:space-between;gap:8px;padding:12px 18px;
+  border-bottom:1px solid var(--line)}
+.topbar-actions{min-width:0;display:flex;align-items:center;
+  justify-content:flex-end;gap:8px}
+.theme-tools{flex:0 0 auto;min-width:0;display:flex;align-items:center;gap:8px}
+.detail{min-height:0;overflow:auto;padding:24px 28px}
+.welcome{height:100%;display:grid;place-content:center;text-align:center;gap:10px;
+  color:var(--muted)}
+.welcome .big{font-size:56px;line-height:1}
+.welcome h2{margin:0;color:var(--text);font-size:26px;font-weight:760}
+.welcome p{margin:0;font-size:15px}
+/* ---------- controls (Game Compressor style) ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  min-height:44px;padding:8px 14px;border-radius:14px;
+  background:var(--surface-solid);color:var(--text);border:1px solid var(--line);
+  cursor:pointer;font-size:15px;font-weight:680;
+  box-shadow:0 8px 18px rgba(37,51,81,.07);
+  transition:transform .18s ease,border-color .18s ease,color .18s ease,
+    box-shadow .18s ease,filter .18s ease}
+.btn svg{width:18px;height:18px;stroke:currentColor;stroke-width:2;fill:none;
+  stroke-linecap:round;stroke-linejoin:round;flex:0 0 auto}
+.btn:hover{transform:translateY(-1px);border-color:rgba(19,102,255,.30);
+  color:var(--accent);box-shadow:0 12px 26px rgba(37,51,81,.12)}
+.btn:active{transform:scale(.98)}
+.btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#fff;border-color:transparent;font-weight:740;box-shadow:var(--button-shadow)}
+.btn.primary:hover{color:#fff;filter:brightness(1.06);border-color:transparent;
+  box-shadow:0 16px 34px rgba(19,102,255,.26)}
+.btn.danger{border-color:rgba(216,76,91,.38);color:var(--danger)}
+.btn.danger:hover{border-color:var(--danger);color:var(--danger);
+  background:rgba(216,76,91,.08);box-shadow:0 12px 26px rgba(216,76,91,.14)}
+.btn:disabled{opacity:.5;cursor:default;pointer-events:none}
+button{border-radius:14px}
+select{min-height:44px;cursor:pointer}select,input[type=search],input[type=datetime-local],#dlg-ts{background:var(--control-bg);
+  color:var(--text);border:1px solid var(--line);border-radius:14px;
+  padding:10px 12px;font:inherit;font-size:15px}
+select:hover,input[type=search]:hover,#dlg-ts:hover{border-color:var(--accent)}
+input[type=search],#dlg-ts{width:100%;min-height:44px}
+.icon-btn{display:grid;align-items:center;justify-content:center;width:44px;
+  height:44px;border-radius:14px;color:var(--muted);cursor:pointer;
+  background:var(--control-bg);border:1px solid var(--line);
+  box-shadow:0 8px 20px rgba(37,51,81,.08);
+  transition:transform .18s ease,background .18s ease,color .18s ease,
+    border-color .18s ease,box-shadow .18s ease}
+.icon-btn:hover{color:var(--accent);background:var(--surface-solid);
+  border-color:rgba(19,102,255,.28);transform:translateY(-1px);
+  box-shadow:0 12px 28px rgba(37,51,81,.12)}
+.icon-btn svg{width:20px;height:20px;stroke:currentColor;stroke-width:2;
+  fill:none;stroke-linecap:round;stroke-linejoin:round}
+.icon-btn:active{transform:scale(.96)}
+.icon-btn.is-danger:hover{color:var(--danger);
+  border-color:rgba(216,76,91,.28);background:rgba(240,106,120,.08)}
+.icon-btn.is-selected{color:#fff;background:var(--accent);border-color:transparent}
+.icon-btn:disabled{cursor:default;opacity:.48;transform:none;box-shadow:none}
+.theme-toggle{flex:0 0 auto;height:44px;display:inline-grid;
+  grid-template-columns:1fr 1fr;gap:3px;align-items:center;padding:3px;
+  border-radius:16px;border:1px solid var(--line);background:var(--control-bg);
+  box-shadow:0 8px 20px rgba(37,51,81,.08)}
+.theme-toggle .icon-btn{min-width:42px;width:42px;height:36px;border-radius:12px;
+  border:0;background:transparent;box-shadow:none}
+.theme-toggle .icon-btn:hover{background:var(--menu-hover-bg);
+  border-color:transparent;box-shadow:none}
+.theme-toggle .icon-btn:hover:not(.is-selected){transform:translateY(-1px)}
+.theme-toggle .icon-btn.is-selected{color:#fff;
+  background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  box-shadow:0 8px 18px rgba(23,105,255,.18)}
+.theme-toggle .icon-btn.is-selected:hover{color:#fff;
+  background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  filter:brightness(1.06)}
+/* ---------- language menu (like Game Compressor) ---------- */
+.language-menu-layer{position:fixed;inset:0;z-index:34;pointer-events:none}
+.language-menu-layer.hidden{display:none}
+.language-menu{position:fixed;width:min(280px,calc(100vw - 24px));
+  max-height:calc(100vh - 24px);overflow:auto;padding:8px;
+  border:1px solid var(--line);border-radius:18px;background:var(--surface);
+  box-shadow:var(--soft-shadow);pointer-events:auto;backdrop-filter:blur(18px)}
+.language-option{width:100%;min-height:46px;display:flex;align-items:center;
+  justify-content:space-between;gap:12px;padding:8px 12px;margin:0;
+  background:transparent;border:0;border-radius:12px;color:var(--text);
+  cursor:pointer;text-align:left;font:inherit}
+.language-option:hover{background:var(--menu-hover-bg)}
+.language-option-leading{display:flex;align-items:center;gap:12px;min-width:0}
+.language-flag{width:27px;height:18px;flex:0 0 27px;display:block;
+  border-radius:3px;overflow:hidden;box-shadow:0 0 0 1px rgba(17,24,39,.16)}
+.language-flag svg{display:block;width:100%;height:100%}
+.language-option-name{font-size:15px;font-weight:650;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.language-check{width:20px;height:20px;flex:0 0 20px;display:grid;
+  place-items:center;opacity:0;color:var(--accent)}
+.language-option[aria-checked="true"] .language-check{opacity:1}
+.language-check svg{width:18px;height:18px;stroke:currentColor;stroke-width:2.4;
+  fill:none;stroke-linecap:round;stroke-linejoin:round}
+.tabs{display:flex;gap:4px;background:var(--control-bg);border-radius:14px;
+  padding:3px;border:1px solid var(--line)}
+.tabs button{border:0;background:transparent;border-radius:11px;
+  padding:8px 14px;font-size:14px;font-weight:640;color:var(--muted);
+  min-height:44px;transition:background .16s ease,color .16s ease}
+/* topbar tabs (PS5/PS4) match the 44px theme/lang/exit buttons:
+   container fixed at 44px, options stretch to 36px inside;
+   toolbar tabs (grouping/layout/filter) match the 44px game launcher */
+.topbar .tabs{height:44px}
+.topbar .tabs button,.toolbar .tabs button{min-height:0}
+.toolbar .tabs{height:44px}
+.tabs button:hover{color:var(--accent);background:var(--menu-hover-bg)}
+.tabs button.active{background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#fff;font-weight:680}
+.tabs button.active:hover{background:linear-gradient(135deg,var(--accent),var(--accent-2));
+  color:#fff;filter:brightness(1.06)}
+.grow{flex:1}
+/* ---------- lists ---------- */
+.grid{display:grid;grid-template-columns:1fr;gap:8px}
+.card{background:var(--control-bg);border:1px solid var(--line);
+  border-radius:18px;padding:14px 16px;cursor:pointer;
+  transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease}
+.card:hover{border-color:rgba(19,102,255,.30);transform:translateY(-1px);
+  box-shadow:0 12px 28px rgba(37,51,81,.14)}
+.card:active{transform:scale(.985)}
+.card h3{margin:0 0 4px;font-size:17px;font-weight:720;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.card .npwr{color:var(--muted);font-size:14px}
+.bar{height:6px;background:var(--bar-bg);border-radius:3px;overflow:hidden;
+  margin-top:8px}
+.bar>div{height:100%;background:var(--green);border-radius:3px;
+  transition:width .4s ease}
+.pct{font-size:15px;color:var(--muted)}
+/* ---------- profile (fake engine) ---------- */
+.profile-status{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.profile-status .chip{display:inline-flex;align-items:center;gap:6px;
+  padding:6px 12px;border-radius:999px;border:1px solid var(--line);
+  background:var(--control-bg);font-size:14px}
+.profile-status .chip.on{border-color:rgba(46,160,67,.45);color:var(--green)}
+.profile-status .chip.off{border-color:rgba(216,76,91,.38);color:var(--danger)}
+.profile-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));
+  gap:12px;margin-bottom:12px}
+.prof-card{cursor:default;padding:16px}
+.prof-card:hover{transform:none;border-color:var(--line);box-shadow:none}
+.prof-card h3{white-space:normal;margin-bottom:10px}
+.prof-stats{display:grid;grid-template-columns:repeat(2,1fr);gap:6px 14px;
+  font-size:15px}
+.prof-stats b{font-weight:720}
+.prof-row{display:flex;align-items:center;gap:10px;margin:10px 0;flex-wrap:wrap}
+/* tier dropdown: a native <select> cannot show images inside its options,
+ * so the list is built by hand - trigger (icon + name) and a popup with
+ * one icon per row */
+.tier-dd{position:relative}
+.tier-dd-btn{display:inline-flex;align-items:center;gap:8px;min-width:170px;
+  padding:5px 12px;border:1px solid var(--line);border-radius:10px;
+  background:var(--control-bg);color:inherit;font:inherit;cursor:pointer}
+.tier-dd-btn img,#p-tier-icon{width:24px;height:24px;flex:0 0 auto}
+.tier-dd-caret{margin-left:auto;color:var(--muted);font-size:12px}
+.tier-dd-list{position:absolute;top:calc(100% + 4px);left:0;z-index:30;
+  min-width:170px;max-height:264px;overflow-y:auto;padding:4px;
+  border:1px solid var(--line);border-radius:10px;
+  background:var(--control-bg);box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.tier-dd-item{display:flex;align-items:center;gap:8px;padding:5px 8px;
+  border-radius:8px;cursor:pointer;white-space:nowrap}
+.tier-dd-item img{width:24px;height:24px;flex:0 0 auto}
+.tier-dd-item:hover,.tier-dd-item.hl{background:rgba(127,127,127,.15)}
+.tier-dd-item.sel{background:rgba(79,140,255,.18)}
+.tier-dd-item .ph{width:24px;height:24px;flex:0 0 auto}
+.prof-row label{min-width:110px;color:var(--muted);font-size:14px}
+.prof-row input[type=range]{flex:1;min-width:120px;accent-color:var(--accent)}
+.prof-row input[type=number],.prof-row select{width:86px;padding:7px 9px;
+  border:1px solid var(--line);border-radius:10px;background:var(--control-bg);
+  color:inherit;font:inherit}
+.prof-counts{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+.prof-counts label{display:flex;align-items:center;gap:6px;font-size:18px}
+.prof-counts input{width:82px;padding:7px 9px;border:1px solid var(--line);
+  border-radius:10px;background:var(--control-bg);color:inherit;font:inherit}
+/* ---------- game detail ---------- */
+.detail-head{display:flex;gap:18px;align-items:center;margin-bottom:18px}
+.detail-head img{width:110px;height:110px;border-radius:22px;object-fit:cover;
+  background:var(--thumb-bg);box-shadow:0 14px 34px rgba(37,51,81,.14)}
+.detail-head h2{font-size:26px;font-weight:760;margin:0 0 6px}
+/* ---------- trophies ---------- */
+.tgrid{display:grid;grid-template-columns:repeat(5,1fr);
+  gap:12px}
+.trophy{background:var(--control-bg);border:1px solid var(--line);
+  border-radius:18px;padding:14px 12px;text-align:center;cursor:pointer;
+  position:relative;display:flex;flex-direction:column;
+  transition:transform .16s ease,border-color .16s ease,
+  box-shadow .16s ease}
+/* earned tiles: highlighted frame + soft glow (PSNProfiles-like);
+ * locked tiles: clearly darker so the two are never confused */
+.trophy.earned{border-color:var(--gold);
+  box-shadow:0 8px 24px rgba(201,143,16,.18)}
+.trophy.locked{opacity:.38;filter:grayscale(1) brightness(.82)}
+.trophy:hover{border-color:var(--accent);transform:translateY(-2px);
+  box-shadow:0 12px 28px rgba(37,51,81,.14)}
+.trophy img{width:96px;height:96px;object-fit:contain;margin:0 auto}
+.trophy .name{font-size:18px;margin:8px 0 2px;word-break:break-word;font-weight:640}
+.trophy .tdetail{font-size:15px;color:var(--muted);margin:0 0 8px;
+  word-break:break-word}
+.trophy .tmeta{margin-top:auto;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:5px;min-height:0;font-size:14px}
+.trophy .tmeta .grade{flex:0 0 auto}
+/* date and time on one line, never wrapped */
+.t-when{display:block;max-width:100%;line-height:1.35;overflow:hidden;
+  text-overflow:ellipsis}
+.t-date{color:var(--muted);font-weight:640;white-space:nowrap}
+.g-P{color:var(--plat)}.g-G{color:var(--gold)}.g-S{color:var(--silver)}.g-B{color:var(--bronze)}
+/* grade as a badge (rarity pill): black text on the metal color */
+.grade{display:inline-flex;align-items:center;padding:2px 10px;border-radius:999px;
+  font-size:12px;font-weight:740;line-height:1.6;color:#14161a;white-space:nowrap;
+  letter-spacing:.02em}
+.grade.g-P{background:var(--plat)}
+.grade.g-G{background:var(--gold)}
+.grade.g-S{background:var(--silver)}
+.grade.g-B{background:var(--bronze)}
+/* dark theme: frame around the pill so it separates from the dark bg */
+html:not(.theme-light) .grade{border:1px solid rgba(255,255,255,.32)}
+.tgrid.as-list{grid-template-columns:1fr;gap:6px}
+.tgrid.as-list .trophy{display:grid;grid-template-columns:44px minmax(0,1fr) auto;
+  column-gap:14px;row-gap:2px;text-align:left;padding:10px 14px;align-items:center}
+.tgrid.as-list .trophy img{width:44px;height:44px;border-radius:12px;
+  object-fit:contain;background:var(--thumb-bg);padding:3px;grid-column:1;
+  grid-row:1 / span 2;margin:0}
+.tgrid.as-list .trophy .name{grid-column:2;grid-row:1;margin:0}
+.tgrid.as-list .trophy .tdetail{grid-column:2;grid-row:2;margin:0;min-height:0}
+.tgrid.as-list .trophy .tmeta{grid-column:3;grid-row:1 / span 2;
+  flex-direction:column;align-items:flex-end;justify-content:center;gap:4px}
+.tgrid.as-list .trophy .t-when{text-align:right}
+.hid-mark{display:inline-flex;align-items:center;justify-content:center;
+  width:21px;height:21px;border-radius:6px;margin-right:6px;flex:0 0 auto;
+  vertical-align:middle;background:var(--text);color:var(--surface)}
+.hid-mark svg{width:14px;height:14px;stroke:currentColor;stroke-width:2.2;
+  fill:none;stroke-linecap:round;stroke-linejoin:round}
+/* ---------- trophy set groups (base game + DLC) ---------- */
+.trophy-group{display:flex;align-items:baseline;gap:10px;width:100%;
+  margin:26px 0 4px;padding:2px 2px 8px;border-bottom:1px solid var(--line);
+  cursor:pointer;text-align:left;font:inherit;color:inherit;
+  border-radius:8px 8px 0 0;transition:color .16s ease}
+.trophy-group:first-child{margin-top:4px}
+.trophy-group:hover .tg-title{color:var(--accent)}
+.tg-title{font-size:22px;font-weight:760;color:var(--text);
+  letter-spacing:.01em}
+.tg-count{font-size:14px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tg-chevron{margin-left:auto;color:var(--muted);font-size:14px;flex:0 0 auto;
+  transition:transform .18s ease}
+.trophy-group.is-collapsed .tg-chevron,
+.grade-head.is-collapsed .tg-chevron{transform:rotate(-90deg)}
+.grade-head{display:flex;align-items:center;gap:8px;width:100%;margin:18px 2px 8px;
+  padding:4px 8px;font-size:15px;font-weight:700;text-transform:uppercase;
+  letter-spacing:.06em;cursor:pointer;text-align:left;font:inherit;
+  border-radius:10px;transition:background .16s ease}
+.grade-head:hover{background:var(--menu-hover-bg)}
+.gh-count{color:var(--muted);font-weight:500;text-transform:none;
+  letter-spacing:0;font-variant-numeric:tabular-nums}
+.gd-dot{width:10px;height:10px;border-radius:999px;flex:0 0 auto;
+  box-shadow:inset 0 1px 1px rgba(255,255,255,.35)}
+.grade-head.g-P .gd-dot{background:var(--plat)}
+.grade-head.g-G .gd-dot{background:var(--gold)}
+.grade-head.g-S .gd-dot{background:var(--silver)}
+.grade-head.g-B .gd-dot{background:var(--bronze)}
+.grade-head.g-P{color:var(--plat)}.grade-head.g-G{color:var(--gold)}
+.grade-head.g-S{color:var(--silver)}.grade-head.g-B{color:var(--bronze)}
+/* ---------- modal (Game Compressor style) ---------- */
+.modal-backdrop{position:fixed;inset:0;display:grid;place-items:center;
+  padding:24px;background:rgba(35,48,71,.28);backdrop-filter:blur(18px);
+  z-index:100;isolation:isolate}
+/* the confirm/trophy dialog always stacks ABOVE the settings window
+ * (both are .modal-backdrop; equal z-index would follow DOM order and
+ * #settings-modal sits later, painting over the dialog) */
+#dlg-backdrop{z-index:110}
+.modal-backdrop.hidden{display:none}
+.modal{width:min(720px,100%);max-height:min(860px,92vh);display:grid;
+  grid-template-rows:auto 1fr;background:var(--modal-bg);color:var(--text);
+  border:1px solid var(--line);border-radius:28px;
+  box-shadow:0 24px 80px var(--modal-shadow);overflow:hidden}
+.modal-head{display:flex;align-items:center;justify-content:space-between;
+  gap:12px;padding:16px 18px;border-bottom:1px solid var(--line)}
+.modal-title{font-size:20px;font-weight:750;min-width:0}
+.modal-body{min-height:0;overflow:auto;padding:14px;position:relative}
+/* JSON: icon in the top-left corner of the working area, not a bottom button */
+.dlg-json{position:absolute;top:4px;left:4px;z-index:2}
+.modal-actions{display:flex;justify-content:center;gap:10px;flex-wrap:wrap;
+  padding-top:14px}
+.modal input[type=datetime-local],.modal input[type=text],.modal select{width:100%;margin-top:6px}
+.modal label{font-size:14px;color:var(--muted);display:block;margin-top:12px}
+.modal .chk{display:flex;align-items:center;gap:8px;margin-top:12px;font-size:15px}
+html:not(.theme-light) .modal{border-color:rgba(245,245,240,.14);
+  box-shadow:0 0 0 1px rgba(245,245,240,.06),0 26px 82px rgba(0,0,0,.58)}
+html:not(.theme-light) .modal-head{background:rgba(31,34,34,.76);
+  border-bottom-color:rgba(245,245,240,.12)}
+/* game launcher: compact button left of the trophy search (44px tall) */
+.game-launcher{display:inline-flex;align-items:center;gap:10px;min-width:0;
+  max-width:100%;height:44px;padding:2px 14px 2px 2px;border:1px solid var(--line);
+  border-radius:999px;background:var(--control-bg);cursor:pointer;
+  box-shadow:0 8px 20px rgba(37,51,81,.08);
+  transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease}
+.game-launcher:hover{border-color:rgba(19,102,255,.28);transform:translateY(-1px);
+  box-shadow:0 12px 28px rgba(37,51,81,.12)}
+.game-launcher .thumb{width:38px;height:38px;border-radius:50%;font-size:11px;
+  flex:0 0 38px;box-shadow:none}
+.gl-title{font-size:15px;font-weight:720;color:var(--text);min-width:0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* JSON viewer */
+.json-pre{margin:0;font:14px/1.5 Consolas,ui-monospace,monospace;color:var(--text);
+  white-space:pre-wrap;word-break:break-all;background:var(--surface-2);
+  border:1px solid var(--line);border-radius:14px;padding:12px;
+  max-height:52vh;overflow:auto}
+/* the JSON body is a fixed-height column: pre scrolls, actions stay visible */
+#json-modal .modal-body{display:flex;flex-direction:column;overflow:hidden}
+#json-modal .json-pre{flex:1 1 auto;min-height:0;max-height:none}
+#json-modal .modal-actions{flex:0 0 auto;padding-top:10px}
+/* NPWR card (opens on launcher click): big cover + description */
+#npwr-modal .modal{width:min(920px,100%)}
+#dlg-backdrop .modal{width:min(920px,100%)}
+.npwr-cover{display:grid;place-items:center;padding:10px 0 2px}
+.npwr-cover img{width:320px;height:320px;max-width:70%;object-fit:cover;
+  border-radius:26px;background:var(--thumb-bg);
+  box-shadow:0 18px 44px rgba(37,51,81,.22)}
+.npwr-desc{margin:16px auto 0;max-width:680px;text-align:center;color:var(--muted);
+  font-size:15px;line-height:1.75;word-break:break-word}
+.npwr-progress{max-width:680px;margin:14px auto 0;text-align:center}
+.npwr-id{color:var(--muted);font-size:14px;font-variant-numeric:tabular-nums;
+  word-break:break-all}
+.npwr-desc .grade{font-size:13px;padding:3px 12px}
+/* rich trophy header inside a dialog (PS5 tile style: big art on top,
+ * grade and date pinned to the bottom row like on the game hub) */
+#dlg-info{margin:0 0 16px;display:flex;flex-direction:column;align-items:center;
+  text-align:center}
+.ti-cover{display:grid;place-items:center;padding:4px 0 0}
+.ti-icon{width:320px;height:320px;object-fit:contain;
+  background:var(--thumb-bg);border-radius:26px;
+  box-shadow:0 18px 44px rgba(37,51,81,.22)}
+.ti-icon-fb{width:320px;height:320px;display:grid;place-items:center;
+  background:var(--thumb-bg);border-radius:26px;color:var(--muted);
+  box-shadow:0 18px 44px rgba(37,51,81,.22)}
+.ti-icon-fb svg{width:64px;height:64px;stroke:currentColor;fill:none;
+  stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.ti-name{margin-top:14px;font-weight:720;font-size:19px;word-break:break-word;
+  display:inline-flex;align-items:center;gap:8px}
+.ti-sub{margin-top:10px;width:100%;max-width:440px;display:flex;gap:12px;
+  align-items:center;justify-content:space-between}
+.ti-date-chip{color:var(--muted);font-size:14px;min-width:0;text-align:right;
+  font-variant-numeric:tabular-nums}
+.ti-detail{color:var(--muted);font-size:15px;margin-top:10px;max-width:560px;
+  white-space:pre-line;word-break:break-word}
+.ti-id{color:var(--muted);font-size:13px;margin-top:6px;
+  font-variant-numeric:tabular-nums}
+/* tmetaHtml() is reused inside the dialog: same meta row as the tile */
+#dlg-info .tmeta{margin-top:10px;display:flex;flex-direction:column;
+  align-items:center;gap:6px}
+/* calendar + unix timestamp input share one row */
+.dlg-date-row{display:flex;gap:10px;align-items:flex-start}
+.dlg-date-row > div{flex:1;min-width:0}
+@media (max-width:860px){
+  .ti-icon,.ti-icon-fb{width:220px;height:220px;border-radius:26px}
+  .dlg-date-row{flex-direction:column}
+  .dlg-json{position:static;margin:0 0 6px}
+}
+button.extra{border-color:var(--danger);color:var(--danger)}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);
+  background:var(--surface);border:1px solid var(--accent);padding:10px 18px;
+  border-radius:14px;opacity:0;transition:opacity .3s;pointer-events:none;
+  z-index:20;box-shadow:var(--soft-shadow);backdrop-filter:blur(18px)}
+#toast.show{opacity:1}
+/* ---------- terminated (Game Compressor style) ---------- */
+.terminated-screen{width:min(520px,calc(100% - 40px));margin:auto;
+  padding:34px 28px;text-align:center}
+.terminated-icon{width:168px;height:168px;margin:0 auto 24px;
+  display:grid;place-items:center;border-radius:46px;
+  border:1px solid rgba(216,76,91,.24);background:rgba(255,240,242,.92);
+  color:var(--danger);box-shadow:0 24px 60px rgba(216,76,91,.18)}
+.terminated-icon svg{width:82px;height:82px;stroke:currentColor;
+  stroke-width:2.15;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.terminated-title{margin:0 0 8px;color:var(--text);font-size:24px;
+  font-weight:780;line-height:1.15}
+.terminated-copy{margin:0;color:var(--muted);font-size:14px;
+  line-height:1.45;font-weight:650}
+html:not(.theme-light) .terminated-icon{color:#fff7f8;
+  border-color:rgba(255,154,166,.42);
+  background:linear-gradient(180deg,#b83246,#7f2230);
+  box-shadow:0 0 0 1px rgba(255,154,166,.10),0 14px 30px rgba(0,0,0,.44)}
+/* ---------- mobile / narrow screens ---------- */
+@media (max-width:860px){
+  body{overflow:auto}
+  .app{grid-template-columns:1fr;height:auto;min-height:100%;
+    padding:10px;gap:10px}
+  .sidebar{max-height:46vh}
+  .content{grid-template-rows:auto 1fr;min-height:62vh}
+  .topbar{flex-wrap:wrap;padding:8px 10px;gap:6px}
+  .topbar-actions{gap:6px}
+  .theme-toggle{height:40px}
+  .theme-toggle .icon-btn{min-width:36px;width:36px;height:32px}
+  .side-tools{padding:8px 8px 0}
+  .detail{padding:12px 14px}
+  .detail-head{gap:12px;margin-bottom:12px}
+  .detail-head img{width:84px;height:84px;border-radius:18px}
+  .detail-head h2{font-size:21px}
+  .game-launcher{max-width:100%}
+  .game-launcher .thumb{width:34px;height:34px;flex-basis:34px}
+  .gl-title{font-size:14px}
+  .btn{min-height:42px;padding:8px 12px;font-size:14px}
+  .toolbar{gap:6px}
+  .tgrid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+  .trophy img{width:64px;height:64px}
+  .tg-title{font-size:18px}
+  .npwr-cover img{width:220px;height:220px;max-width:60%}
+  dialog{width:94%}
+}
+@media (max-width:520px){
+  .sidebar{max-height:38vh}
+  .thumb{width:46px;height:46px}
+  .game-row{min-height:64px;padding:8px 10px}
+  .tabs button{padding:8px 10px;font-size:13px}
+  .npwr-cover img{width:180px;height:180px;max-width:60%}
+}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <div class="brand-row">
+        <img class="brand-ico" alt="" src="/brand-icon.png">
+        <div class="brand-col">
+          <h1 class="sidebar-brand"><span>Trophy Info</span><span class="by">by Zubastic</span>
+            <span class="sidebar-version" id="t-version"></span></h1>
+          <div class="side-progress hidden" id="side-progress">
+            <div class="sp-title" id="sp-title"></div>
+            <div class="pct" id="sp-pct"></div>
+            <div class="bar"><div id="sp-bar"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="side-tools">
+      <button class="icon-btn" id="btn-refresh" title="Refresh"></button>
+      <input type="search" id="search">
+    </div>
+    <div class="game-list" id="games"></div>
+  </aside>
+
+  <main class="content">
+    <div class="topbar">
+      <div class="theme-tools">
+        <div class="theme-toggle" role="group">
+          <button class="icon-btn" id="theme-dark" title="Dark"></button>
+          <button class="icon-btn" id="theme-light" title="Light"></button>
+        </div>
+        <nav class="tabs">
+          <button id="tab-games" class="active">🎮</button>
+          <button id="tab-ps4">💾 PS4</button>
+          <button id="tab-profile">🏆</button>
+        </nav>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="btn-settings" title="Settings"></button>
+        <button class="icon-btn" id="btn-lang" title="Language"></button>
+        <button class="icon-btn is-danger" id="btn-terminate" title="Exit"></button>
+      </div>
+    </div>
+    <section class="detail" id="detail">
+      <div id="view-games" class="hidden"></div>
+
+      <div id="view-game" class="hidden">
+        <div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+          <button class="game-launcher" id="game-icon-btn" type="button">
+            <span class="thumb"><span class="thumb-fb" id="gc-fb"></span><img id="game-icon" loading="lazy" alt="" onerror="this.style.display='none'"></span>
+            <span class="gl-title" id="gc-title"></span>
+          </button>
+          <input type="search" id="t-search" style="flex:1;min-width:160px">
+          <div class="tabs" id="view-grouping">
+            <button id="btn-view-grouped" class="active"></button>
+            <button id="btn-view-flat"></button>
+          </div>
+          <div class="tabs" id="view-layout">
+            <button id="btn-view-tiles" class="active"></button>
+            <button id="btn-view-rows"></button>
+          </div>
+          <div class="tabs" id="trophy-filter">
+            <button id="btn-filter-locked"></button>
+            <button id="btn-filter-unlocked"></button>
+            <button id="btn-filter-all" class="active"></button>
+          </div>
+        </div>
+        <div id="trophies"></div>
+      </div>
+
+      <div id="view-ps4" class="hidden">
+        <div id="ps4-list">
+          <div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+            <input type="search" id="ps4-path" style="flex:1;min-width:200px"
+                   placeholder="/mnt/usb0">
+            <button class="btn primary" id="btn-ps4-scan"></button>
+          </div>
+          <p id="ps4-hint" class="side-hint" style="color:var(--muted)"></p>
+          <div class="grid" id="ps4-sets"></div>
+          <p id="ps4-no-sets" class="hidden" style="color:var(--muted)"></p>
+        </div>
+        <div id="ps4-detail" class="hidden">
+          <div class="toolbar" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+            <button id="btn-ps4-back" class="btn"></button>
+            <span class="grow"></span>
+            <button id="btn-ps4-import" class="btn danger"></button>
+          </div>
+          <div class="detail-head">
+            <div>
+              <h2 id="ps4-name" style="margin:0 0 6px"></h2>
+              <div class="pct" id="ps4-progress"></div>
+              <div class="bar" style="width:260px"><div id="ps4-bar"></div></div>
+            </div>
+          </div>
+          <div id="ps4-trophies"></div>
+        </div>
+      </div>
+
+      <div id="view-profile" class="hidden">
+        <div class="profile-status" id="prof-status"></div>
+        <div class="profile-grid">
+          <div class="card prof-card">
+            <h3 id="prof-real-title"></h3>
+            <div class="prof-stats" id="prof-real"></div>
+          </div>
+          <div class="card prof-card">
+            <h3 id="prof-eff-title"></h3>
+            <div class="prof-stats" id="prof-eff"></div>
+          </div>
+        </div>
+        <div class="profile-grid">
+          <div class="card prof-card">
+            <h3 id="prof-sliders-title"></h3>
+            <div class="prof-row">
+              <label for="p-lvl" id="p-lvl-lbl"></label>
+              <input type="range" id="p-lvl" min="0" max="999" step="1" value="0">
+              <input type="number" id="p-lvl-n" min="0" max="999" value="0">
+            </div>
+            <div class="prof-row">
+              <label for="p-prog" id="p-prog-lbl"></label>
+              <input type="range" id="p-prog" min="0" max="100" step="1" value="0">
+              <input type="number" id="p-prog-n" min="0" max="100" value="0">
+            </div>
+            <div class="prof-row">
+              <button class="btn primary" id="btn-prof-lvl"></button>
+              <button class="btn" id="btn-prof-lvl-off"></button>
+            </div>
+            <div class="prof-row">
+              <label><input type="checkbox" id="p-auto"> <span id="p-auto-lbl"></span></label>
+            </div>
+            <div class="prof-row">
+              <label id="p-tier-lbl"></label>
+              <div id="p-tier-dd" class="tier-dd" tabindex="0">
+                <button type="button" id="p-tier-btn" class="tier-dd-btn">
+                  <img id="p-tier-icon" alt="">
+                  <span id="p-tier-name"></span>
+                  <span class="tier-dd-caret">&#9662;</span>
+                </button>
+                <div id="p-tier-list" class="tier-dd-list" hidden></div>
+              </div>
+            </div>
+            <div class="prof-row">
+              <button class="btn" id="btn-prof-tier-off"></button>
+            </div>
+          </div>
+          <div class="card prof-card">
+            <h3 id="prof-counts-title"></h3>
+            <div class="prof-counts">
+              <label>🏆<input type="number" id="p-pt" min="0" max="9999" value="0"></label>
+              <label>🥇<input type="number" id="p-gd" min="0" max="9999" value="0"></label>
+              <label>🥈<input type="number" id="p-sv" min="0" max="9999" value="0"></label>
+              <label>🥉<input type="number" id="p-br" min="0" max="9999" value="0"></label>
+            </div>
+            <div class="prof-row">
+              <button class="btn primary" id="btn-prof-counts"></button>
+              <button class="btn" id="btn-prof-counts-off"></button>
+            </div>
+            <div class="prof-row">
+              <label for="p-pts" id="p-pts-lbl"></label>
+              <input type="number" id="p-pts" min="0" step="1" placeholder="0">
+              <button class="btn primary" id="btn-prof-pts"></button>
+            </div>
+          </div>
+        </div>
+        <div class="prof-row">
+          <button class="btn danger" id="btn-prof-off"></button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="modal-backdrop hidden" id="dlg-backdrop">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+    <div class="modal-head">
+      <div class="modal-title" id="dlg-title"></div>
+      <button class="icon-btn" id="dlg-close" type="button" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <button class="icon-btn dlg-json hidden" id="dlg-json" type="button"
+              aria-label="JSON"></button>
+      <div id="dlg-info" class="hidden"></div>
+      <p id="dlg-text" style="color:var(--muted)"></p>
+      <div class="dlg-date-row">
+        <div id="dlg-input-row" class="hidden">
+          <label id="dlg-input-label" for="dlg-input"></label>
+          <input type="datetime-local" id="dlg-input" step="1">
+        </div>
+        <div id="dlg-ts-row" class="hidden">
+          <label id="dlg-ts-label" for="dlg-ts"></label>
+          <input type="text" id="dlg-ts" inputmode="numeric"
+                 placeholder="1604769637" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div id="dlg-select-row" class="hidden">
+        <label id="dlg-select-label" for="dlg-select"></label>
+        <select id="dlg-select"></select>
+      </div>
+      <label class="chk hidden" id="dlg-chk-row">
+        <input type="checkbox" id="dlg-chk" checked>
+        <span id="dlg-chk-label"></span>
+      </label>
+      <div class="modal-actions">
+        <button id="dlg-extra" class="btn danger hidden"></button>
+        <button id="dlg-cancel" class="btn"></button>
+        <button id="dlg-ok" class="btn primary"></button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="modal-backdrop hidden" id="npwr-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="npwr-title">
+    <div class="modal-head">
+      <div class="modal-title" id="npwr-title"></div>
+      <button class="icon-btn" id="npwr-close" type="button" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <button class="icon-btn dlg-json" id="btn-json" type="button"
+              aria-label="JSON"></button>
+      <div class="npwr-cover">
+        <img id="npwr-icon" alt="" onerror="this.style.visibility='hidden'">
+      </div>
+      <div class="npwr-desc" id="npwr-desc"></div>
+      <div class="npwr-progress">
+        <div class="pct" id="npwr-progress"></div>
+        <div class="bar"><div id="npwr-bar"></div></div>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-unlock-all" class="btn"></button>
+        <button id="btn-lock-all" class="btn danger"></button>
+        <button id="btn-backup" class="btn"></button>
+        <button id="btn-restore" class="btn"></button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="modal-backdrop hidden" id="json-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="json-title">
+    <div class="modal-head">
+      <div class="modal-title" id="json-title"></div>
+      <button class="icon-btn" id="json-close" type="button" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <pre class="json-pre" id="json-pre"></pre>
+      <div class="modal-actions">
+        <button id="btn-json-export" class="btn"></button>
+        <button id="btn-json-import" class="btn"></button>
+        <input type="file" id="json-file" accept=".json,application/json" class="hidden">
+        <button id="btn-json-copy" class="btn"></button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="modal-backdrop hidden" id="settings-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="set-title">
+    <div class="modal-head">
+      <div class="modal-title" id="set-title"></div>
+      <button class="icon-btn" id="set-close" type="button" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <p id="set-tile-state" style="color:var(--muted)"></p>
+      <label class="chk">
+        <input type="checkbox" id="set-tile" checked>
+        <span id="set-tile-label"></span>
+      </label>
+      <label class="chk">
+        <input type="checkbox" id="set-tile-lang">
+        <span id="set-tile-lang-label"></span>
+      </label>
+      <p id="set-bak-state" style="color:var(--muted)"></p>
+      <div class="modal-actions">
+        <button id="set-bak-clean" class="btn danger hidden"></button>
+        <button id="set-dump" class="btn"></button>
+        <button id="set-pdump" class="btn"></button>
+        <button id="set-uninstall" class="btn danger hidden"></button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<div class="language-menu-layer hidden" id="lang-menu-layer">
+  <div class="language-menu" id="lang-menu" role="menu"></div>
+</div>
+
+<script>
+"use strict";
+/* ============================ i18n ============================ */
+const I18N = {
+"en-US":{unlock:"Unlock",ui:"English",games:"Games",refresh:"Refresh",search:"Search...",
+ all:"All",unlocked:"Unlocked",locked:"Locked",progress:"Progress",
+ unlockAll:"Unlock all",backup:"Backup",restore:"Restore",
+ confirmUnlock:"Unlock this trophy?",confirmUnlockAll:"Unlock ALL locked trophies of this game?",
+ yes:"Yes",cancel:"Cancel",loading:"Loading...",noGames:"No trophy sets found.",
+ unlockedAt:"Unlocked",never:"locked",filterLocked:"Locked only",
+ filterUnlocked:"Unlocked only",backupOk:"Backup done",restoreOk:"Restored",
+ unlockOk:"Trophy unlocked",lockOk:"Trophy locked",unlockAllOk:"Trophies unlocked",
+ error:"Error",type:"Type",group:"Group",of:"of",uiLang:"UI language",metaLang:"Trophy language",noTrophies:"No trophies.",gameRunning:"A game is running — close it before modifying trophies.",
+ baseGame:"Base game",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Title:"PS4 trophies (data-transfer export)",ps4Scan:"Scan",
+ ps4Hint:"Point to the EXPORT folder copied from PS4 (contains TROPHY/<uid>_<NPWR...>). Leave empty to probe common mounts.",
+ ps4NoSets:"No PS4 trophy export sets found.",ps4Import:"Import to PS5…",
+ ps4ImportTitle:"Import PS4 trophies into a PS5 game",
+ ps4ImportText:"Unlocked trophies are matched by ID. Only locked PS5 trophies are written; nothing is deleted.",
+ ps4SelectGame:"Target PS5 game",ps4KeepTs:"Keep original unlock dates",
+ ps4ImportOk:"Imported: added {a}, already had {k}, no counterpart {m}",
+ ps4AutoBackup:"A .bak backup was created automatically",
+ ps4Edit:"Edit trophy",ps4SetDate:"Unlock date (empty = now)",tsField:"Unix timestamp (seconds)",
+ ps4EditDate:"Change unlock date",ps4DeleteUnlock:"Delete unlock",
+ ps4EditOk:"Updated",ps4Unknown:"Trophy",tsInvalid:"Invalid date",
+ lockAll:"Delete all unlocks",confirmLockAll:"Reset ALL unlocked trophies of this game to locked?",
+ lockAllOk:"Unlocks removed",
+ exitConfirm:"Terminate Trophy Info?",exitTitle:"Trophy Info terminated",
+ exitMessage:"You can close this browser tab now.",
+ compactOn:"Compact view",welcome:"Select a game from the list",
+ welcomeSub:"Trophy sets of this PS5 account are shown on the left.",
+ gameCount:"{n} trophy sets",
+ gamesError:"Failed to load games: {e}",
+ viewGrouped:"Grouped",viewFlat:"Flat",viewTiles:"Tiles",viewRows:"List",
+ totalProgress:"Total progress",gameInfo:"Game info",close:"Close",
+ jsonView:"View JSON",copy:"Copy",copied:"Copied to clipboard",jsonExport:"Export JSON",jsonImport:"Import JSON",jsonInvalid:"Invalid JSON file",jsonImported:"JSON loaded",ps4Update:"Update",noDate:"no date set",setVersion:"Set version",trophiesLabel:"Trophies",trophyGroups:"DLC groups",
+  settings:"Settings",
+  setTile:"Show the Trophy Info tile on the PS5 home screen",
+  setTileInstalled:"The launcher tile is currently installed.",
+  setTileAbsent:"No launcher tile on the home screen.",
+  setTileOn:"Tile enabled - installing it now",
+  setTileOff:"Tile disabled - the installed tile was removed",
+  setBakFound:"Found {n} .bak backup(s), {kb} KB total.",
+  setBakNone:"No .bak backups found.",
+  setBakClean:"Delete .bak files",
+  setBakConfirm:"Delete ALL .bak trophy backups? Make sure you do not need them.",
+  setBakCleanOk:"Deleted {n} .bak file(s)",
+  setDump:"Memory dump",
+  setDumpHint:"Reads host memory through the engine dmap (honest channel). Format: hex address [length], e.g. 0x881234000 256 (length 1..256, default 256).",
+  setDumpAddr:"Address (hex) [length]",
+  setPDump:"Dump process memory",
+  setPDumpProg:"Dumping {d} / {t} MB…",
+  setPDumpOk:"Dump saved: {p}",
+  setUninstall:"Remove tile",
+  setUninstallConfirm:"Remove the Trophy Info tile from the home screen? The web UI stays reachable at this address, and the tile stays off after payload restarts.",
+  setUninstallOk:"Tile removed",
+  setTileLang:"English-only tile title",
+  setTileLangOk:"Tile language saved",
+  setTileLangRe:"Tile reinstalled with the new title",
+ unknown:"Unknown trophy"},
+"ru-RU":{unlock:"Получить",ui:"Русский",games:"Игры",refresh:"Обновить",search:"Поиск...",
+ all:"Все",unlocked:"Получены",locked:"Заблокированы",progress:"Прогресс",
+ unlockAll:"Получить все",backup:"Бэкап",restore:"Восстановить",
+ confirmUnlock:"Получить этот трофей?",confirmUnlockAll:"Получить ВСЕ заблокированные трофеи этой игры?",
+ yes:"Да",cancel:"Отмена",loading:"Загрузка...",noGames:"Наборы трофеев не найдены.",
+ unlockedAt:"Получен",never:"заблокирован",filterLocked:"Только заблокированные",
+ filterUnlocked:"Только полученные",backupOk:"Бэкап создан",restoreOk:"Восстановлено",
+ unlockOk:"Трофей получен",lockOk:"Трофей сброшен",unlockAllOk:"Трофеи получены",
+ error:"Ошибка",type:"Тип",group:"Группа",of:"из",uiLang:"Язык интерфейса",metaLang:"Язык трофеев",noTrophies:"Трофеев нет.",gameRunning:"Запущена игра — закройте её перед изменением трофеев.",
+ baseGame:"Основная игра",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Title:"Трофеи PS4 (экспорт переноса)",ps4Scan:"Сканировать",
+ ps4Hint:"Укажите папку EXPORT, скопированную с PS4 (внутри TROPHY/<uid>_<NPWR...>). Пусто — проверить стандартные монтирования.",
+ ps4NoSets:"Наборы экспорта трофеев PS4 не найдены.",ps4Import:"Импортировать в PS5…",
+ ps4ImportTitle:"Импорт трофеев PS4 в игру PS5",
+ ps4ImportText:"Полученные трофеи сопоставляются по ID. Записываются только заблокированные трофеи PS5; ничего не удаляется.",
+ ps4SelectGame:"Целевая игра PS5",ps4KeepTs:"Сохранить исходные даты получения",
+ ps4ImportOk:"Импортировано: добавлено {a}, уже было {k}, без пары {m}",
+ ps4AutoBackup:"Резервная копия .bak создана автоматически",
+ ps4Edit:"Редактировать трофей",ps4SetDate:"Дата получения (пусто = сейчас)",tsField:"Unix-timestamp (секунды)",
+ ps4EditDate:"Изменить дату получения",ps4DeleteUnlock:"Удалить получение",
+ ps4EditOk:"Обновлено",ps4Unknown:"Трофей",tsInvalid:"Неверная дата",
+ lockAll:"Удалить все получения",confirmLockAll:"Сбросить ВСЕ полученные трофеи этой игры?",
+ lockAllOk:"Получения удалены",
+ exitConfirm:"Завершить Trophy Info?",exitTitle:"Trophy Info завершён",
+ exitMessage:"Теперь можно закрыть вкладку браузера.",
+ compactOn:"Компактный вид",welcome:"Выберите игру из списка",
+ welcomeSub:"Наборы трофеев этого аккаунта PS5 показаны слева.",
+ gameCount:"Наборов трофеев: {n}",
+ gamesError:"Не удалось загрузить игры: {e}",
+ viewGrouped:"Группами",viewFlat:"Плоско",viewTiles:"Плитка",viewRows:"Список",
+ totalProgress:"Общий прогресс",gameInfo:"Об игре",close:"Закрыть",
+ jsonView:"Просмотр JSON",copy:"Копировать",copied:"Скопировано",jsonExport:"Экспорт JSON",jsonImport:"Загрузить JSON",jsonInvalid:"Некорректный JSON-файл",jsonImported:"JSON загружен",ps4Update:"Обновить",noDate:"дата не установлена",setVersion:"Версия набора",trophiesLabel:"Трофеи",trophyGroups:"DLC-групп",
+  settings:"Настройки",
+  setTile:"Показывать плитку Trophy Info на главном экране PS5",
+  setTileInstalled:"Плитка-лаунчер сейчас установлена.",
+  setTileAbsent:"Плитки-лаунчера на главном экране нет.",
+  setTileOn:"Плитка включена - устанавливаю её сейчас",
+  setTileOff:"Плитка отключена - установленная плитка удалена",
+  setBakFound:"Найдено .bak-копий: {n}, всего {kb} КБ.",
+  setBakNone:".bak-копий не найдено.",
+  setBakClean:"Удалить .bak-файлы",
+  setBakConfirm:"Удалить ВСЕ .bak-копии трофеев? Убедитесь, что они вам не нужны.",
+  setBakCleanOk:"Удалено .bak-файлов: {n}",
+  setDump:"Дамп памяти",
+  setDumpHint:"Чтение памяти хоста через dmap движка (честный канал). Формат: hex-адрес [длина], например 0x881234000 256 (длина 1..256, по умолчанию 256).",
+  setDumpAddr:"Адрес (hex) [длина]",
+  setPDump:"Дамп памяти процесса",
+  setPDumpProg:"Дамп {d} / {t} МБ…",
+  setPDumpOk:"Дамп сохранён: {p}",
+  setUninstall:"Удалить плитку",
+  setUninstallConfirm:"Убрать плитку Trophy Info с домашнего экрана? Веб-интерфейс останется доступен по этому адресу, плитка не вернётся после перезапуска payload.",
+  setUninstallOk:"Плитка удалена",
+  setTileLang:"Название плитки только на английском",
+  setTileLangOk:"Язык плитки сохранён",
+  setTileLangRe:"Плитка переустановлена с новым названием",
+ unknown:"Неизвестный трофей"},
+"de-DE":{unlock:"Freischalten",ui:"Deutsch",games:"Spiele",refresh:"Aktualisieren",search:"Suchen...",
+ all:"Alle",unlocked:"Freigeschaltet",locked:"Gesperrt",progress:"Fortschritt",
+ unlockAll:"Alle freischalten",backup:"Sicherung",restore:"Wiederherstellen",
+ confirmUnlock:"Diese Trophäe freischalten?",confirmUnlockAll:"ALLE gesperrten Trophäen dieses Spiels freischalten?",
+ yes:"Ja",cancel:"Abbrechen",loading:"Lädt...",noGames:"Keine Trophäensets gefunden.",
+ unlockedAt:"Freigeschaltet",never:"gesperrt",filterLocked:"Nur gesperrte",
+ filterUnlocked:"Nur freigeschaltete",backupOk:"Sicherung erstellt",restoreOk:"Wiederhergestellt",
+ unlockOk:"Trophäe freigeschaltet",lockOk:"Trophäe zurückgesetzt",unlockAllOk:"Trophäen freigeschaltet",
+ error:"Fehler",type:"Typ",group:"Gruppe",of:"von",uiLang:"Sprache",metaLang:"Trophäen-Sprache",
+ viewGrouped:"Gruppiert",viewFlat:"Flach",viewTiles:"Kacheln",viewRows:"Liste",
+ totalProgress:"Gesamtfortschritt",gameInfo:"Spielinfo",close:"Schließen",
+ confirmLockAll:"ALLE freigeschalteten Trophäen dieses Spiels zurücksetzen?",
+ exitConfirm:"Trophy Info beenden?",exitTitle:"Trophy Info beendet",
+ exitMessage:"Sie können diesen Browser-Tab jetzt schließen.",
+ gameCount:"{n} Trophäensets",gamesError:"Spiele konnten nicht geladen werden: {e}",
+ gameRunning:"Ein Spiel läuft — schließen Sie es, bevor Sie Trophäen ändern.",
+ lockAll:"Alle Freischaltungen löschen",lockAllOk:"Freischaltungen gelöscht",
+ noTrophies:"Keine Trophäen.",tsInvalid:"Ungültiges Datum",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Scan:"Scannen",ps4Hint:"Geben Sie den EXPORT-Ordner an, der von der PS4 kopiert wurde (enthält TROPHY/<uid>_<NPWR...>). Leer — gängige Mounts prüfen.",
+ ps4NoSets:"Keine PS4-Trophäen-Export-Sets gefunden.",ps4Import:"In PS5 importieren…",
+ ps4ImportTitle:"PS4-Trophäen in ein PS5-Spiel importieren",
+ ps4ImportText:"Freigeschaltete Trophäen werden per ID zugeordnet. Nur gesperrte PS5-Trophäen werden geschrieben; nichts wird gelöscht.",
+ ps4SelectGame:"Ziel-PS5-Spiel",ps4KeepTs:"Original-Freischalttermine behalten",
+ ps4ImportOk:"Importiert: {a} hinzugefügt, {k} bereits vorhanden, {m} ohne Entsprechung",
+ ps4AutoBackup:"Es wurde automatisch ein .bak-Backup erstellt",
+ ps4Edit:"Trophäe bearbeiten",ps4SetDate:"Freischaltdatum (leer = jetzt)",tsField:"Unix-Zeitstempel (Sekunden)",
+ ps4EditDate:"Freischaltdatum ändern",ps4DeleteUnlock:"Freischaltung löschen",
+ ps4EditOk:"Aktualisiert",
+ jsonView:"JSON ansehen",copy:"Kopieren",copied:"Kopiert",jsonExport:"JSON exportieren",jsonImport:"JSON importieren",jsonInvalid:"Ungültige JSON-Datei",jsonImported:"JSON geladen",ps4Update:"Aktualisieren",noDate:"kein Datum gesetzt",setVersion:"Set-Version",trophiesLabel:"Trophäen",trophyGroups:"DLC-Gruppen",
+ unknown:"Unbekannte Trophäe",
+ baseGame:"Hauptspiel"},
+"fr-FR":{unlock:"Débloquer",ui:"Français",games:"Jeux",refresh:"Actualiser",search:"Rechercher...",
+ all:"Tous",unlocked:"Débloqués",locked:"Verrouillés",progress:"Progression",
+ unlockAll:"Tout débloquer",backup:"Sauvegarde",restore:"Restaurer",
+ confirmUnlock:"Débloquer ce trophée ?",confirmUnlockAll:"Débloquer TOUS les trophées verrouillés de ce jeu ?",
+ yes:"Oui",cancel:"Annuler",loading:"Chargement...",noGames:"Aucun ensemble de trophées trouvé.",
+ unlockedAt:"Débloqué",never:"verrouillé",filterLocked:"Verrouillés seulement",
+ filterUnlocked:"Débloqués seulement",backupOk:"Sauvegarde créée",restoreOk:"Restauré",
+ unlockOk:"Trophée débloqué",lockOk:"Trophée réinitialisé",unlockAllOk:"Trophées débloqués",
+ error:"Erreur",type:"Type",group:"Groupe",of:"sur",uiLang:"Langue",metaLang:"Langue des trophées",
+ viewGrouped:"Groupé",viewFlat:"Plat",viewTiles:"Tuiles",viewRows:"Liste",
+ totalProgress:"Progression globale",gameInfo:"Infos du jeu",close:"Fermer",
+ confirmLockAll:"Réinitialiser TOUS les trophées débloqués de ce jeu ?",
+ exitConfirm:"Fermer Trophy Info ?",exitTitle:"Trophy Info terminé",
+ exitMessage:"Vous pouvez fermer cet onglet maintenant.",
+ gameCount:"{n} ensembles de trophées",gamesError:"Échec du chargement des jeux : {e}",
+ gameRunning:"Un jeu est en cours — fermez-le avant de modifier les trophées.",
+ lockAll:"Supprimer tous les déblocages",lockAllOk:"Déblocages supprimés",
+ noTrophies:"Aucun trophée.",tsInvalid:"Date invalide",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Scan:"Scanner",ps4Hint:"Indiquez le dossier EXPORT copié depuis la PS4 (contient TROPHY/<uid>_<NPWR...>). Vide — montages courants testés.",
+ ps4NoSets:"Aucun ensemble d'export de trophées PS4 trouvé.",ps4Import:"Importer vers PS5…",
+ ps4ImportTitle:"Importer des trophées PS4 dans un jeu PS5",
+ ps4ImportText:"Les trophées débloqués sont associés par ID. Seuls les trophées PS5 verrouillés sont écrits ; rien n'est supprimé.",
+ ps4SelectGame:"Jeu PS5 cible",ps4KeepTs:"Conserver les dates de déblocage d'origine",
+ ps4ImportOk:"Importé : {a} ajoutés, {k} déjà présents, {m} sans correspondance",
+ ps4AutoBackup:"Une sauvegarde .bak a été créée automatiquement",
+ ps4Edit:"Modifier le trophée",ps4SetDate:"Date de déblocage (vide = maintenant)",tsField:"Horodatage Unix (secondes)",
+ ps4EditDate:"Changer la date de déblocage",ps4DeleteUnlock:"Supprimer le déblocage",
+ ps4EditOk:"Mis à jour",
+ jsonView:"Voir le JSON",copy:"Copier",copied:"Copié",jsonExport:"Exporter le JSON",jsonImport:"Importer le JSON",jsonInvalid:"Fichier JSON invalide",jsonImported:"JSON chargé",ps4Update:"Mettre à jour",noDate:"date non définie",setVersion:"Version du set",trophiesLabel:"Trophées",trophyGroups:"Groupes DLC",
+ unknown:"Trophée inconnu",
+ baseGame:"Jeu de base"},
+"it-IT":{unlock:"Sblocca",ui:"Italiano",games:"Giochi",refresh:"Aggiorna",search:"Cerca...",
+ all:"Tutti",unlocked:"Sbloccati",locked:"Bloccati",progress:"Avanzamento",
+ unlockAll:"Sblocca tutti",backup:"Backup",restore:"Ripristina",
+ confirmUnlock:"Sbloccare questo trofeo?",confirmUnlockAll:"Sbloccare TUTTI i trofei bloccati di questo gioco?",
+ yes:"Sì",cancel:"Annulla",loading:"Caricamento...",noGames:"Nessun set di trofei trovato.",
+ unlockedAt:"Sbloccato",never:"bloccato",filterLocked:"Solo bloccati",
+ filterUnlocked:"Solo sbloccati",backupOk:"Backup creato",restoreOk:"Ripristinato",
+ baseGame:"Gioco base",
+ unlockOk:"Trofeo sbloccato",lockOk:"Trofeo azzerato",unlockAllOk:"Trofei sbloccati",
+ error:"Errore",type:"Tipo",group:"Gruppo",of:"di",uiLang:"Lingua",metaLang:"Lingua trofei",
+ viewGrouped:"Raggruppati",viewFlat:"Piatti",viewTiles:"Piastrelle",viewRows:"Elenco",
+ totalProgress:"Progresso totale",gameInfo:"Info gioco",close:"Chiudi",
+ confirmLockAll:"Azzerare TUTTI i trofei sbloccati di questo gioco?",
+ exitConfirm:"Terminare Trophy Info?",exitTitle:"Trophy Info terminato",
+ exitMessage:"Ora puoi chiudere questa scheda del browser.",
+ gameCount:"{n} set di trofei",gamesError:"Impossibile caricare i giochi: {e}",
+ gameRunning:"Un gioco è in esecuzione — chiudilo prima di modificare i trofei.",
+ lockAll:"Elimina tutti gli sblocchi",lockAllOk:"Sblocchi eliminati",
+ noTrophies:"Nessun trofeo.",tsInvalid:"Data non valida",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Scan:"Scansiona",ps4Hint:"Indica la cartella EXPORT copiata dalla PS4 (contiene TROPHY/<uid>_<NPWR...>). Vuota — verifica dei mount comuni.",
+ ps4NoSets:"Nessun set di esportazione trofei PS4 trovato.",ps4Import:"Importa in PS5…",
+ ps4ImportTitle:"Importa trofei PS4 in un gioco PS5",
+ ps4ImportText:"I trofei sbloccati vengono abbinati per ID. Vengono scritti solo i trofei PS5 bloccati; nulla viene eliminato.",
+ ps4SelectGame:"Gioco PS5 di destinazione",ps4KeepTs:"Mantieni le date di sblocco originali",
+ ps4ImportOk:"Importati: aggiunti {a}, già presenti {k}, senza coppia {m}",
+ ps4AutoBackup:"Backup .bak creato automaticamente",
+ ps4Edit:"Modifica trofeo",ps4SetDate:"Data di sblocco (vuoto = adesso)",tsField:"Timestamp Unix (secondi)",
+ ps4EditDate:"Cambia data di sblocco",ps4DeleteUnlock:"Elimina sblocco",
+ ps4EditOk:"Aggiornato",
+ jsonView:"Vedi JSON",copy:"Copia",copied:"Copiato",jsonExport:"Esporta JSON",jsonImport:"Importa JSON",jsonInvalid:"File JSON non valido",jsonImported:"JSON caricato",ps4Update:"Aggiorna",noDate:"nessuna data",setVersion:"Versione del set",trophiesLabel:"Trofei",trophyGroups:"Gruppi DLC",
+ unknown:"Trofeo sconosciuto"},
+"es-ES":{unlock:"Desbloquear",ui:"Español",games:"Juegos",refresh:"Actualizar",search:"Buscar...",
+ all:"Todos",unlocked:"Desbloqueados",locked:"Bloqueados",progress:"Progreso",
+ unlockAll:"Desbloquear todo",backup:"Copia",restore:"Restaurar",
+ confirmUnlock:"¿Desbloquear este trofeo?",confirmUnlockAll:"¿Desbloquear TODOS los trofeos bloqueados de este juego?",
+ yes:"Sí",cancel:"Cancelar",loading:"Cargando...",noGames:"No se encontraron conjuntos de trofeos.",
+ unlockedAt:"Desbloqueado",never:"bloqueado",filterLocked:"Solo bloqueados",
+ filterUnlocked:"Solo desbloqueados",backupOk:"Copia creada",restoreOk:"Restaurado",
+ baseGame:"Juego principal",
+ unlockOk:"Trofeo desbloqueado",lockOk:"Trofeo restablecido",unlockAllOk:"Trofeos desbloqueados",
+ error:"Error",type:"Tipo",group:"Grupo",of:"de",uiLang:"Idioma",metaLang:"Idioma de trofeos",
+ viewGrouped:"Agrupados",viewFlat:"Plano",viewTiles:"Mosaico",viewRows:"Lista",
+ totalProgress:"Progreso total",gameInfo:"Info del juego",close:"Cerrar",
+ confirmLockAll:"¿Restablecer TODOS los trofeos desbloqueados de este juego?",
+ exitConfirm:"¿Terminar Trophy Info?",exitTitle:"Trophy Info terminado",
+ exitMessage:"Ya puedes cerrar esta pestaña del navegador.",
+ gameCount:"{n} conjuntos de trofeos",gamesError:"No se pudieron cargar los juegos: {e}",
+ gameRunning:"Hay un juego en ejecución: ciérralo antes de modificar trofeos.",
+ lockAll:"Eliminar todos los desbloqueos",lockAllOk:"Desbloqueos eliminados",
+ noTrophies:"No hay trofeos.",tsInvalid:"Fecha no válida",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Scan:"Escanear",ps4Hint:"Indica la carpeta EXPORT copiada de PS4 (contiene TROPHY/<uid>_<NPWR...>). Vacío: se prueban montajes comunes.",
+ ps4NoSets:"No se encontraron conjuntos de exportación de trofeos PS4.",ps4Import:"Importar a PS5…",
+ ps4ImportTitle:"Importar trofeos PS4 a un juego PS5",
+ ps4ImportText:"Los trofeos desbloqueados se emparejan por ID. Solo se escriben los trofeos PS5 bloqueados; no se elimina nada.",
+ ps4SelectGame:"Juego PS5 de destino",ps4KeepTs:"Conservar las fechas de desbloqueo originales",
+ ps4ImportOk:"Importado: añadidos {a}, ya había {k}, sin par {m}",
+ ps4AutoBackup:"Se creó una copia .bak automáticamente",
+ ps4Edit:"Editar trofeo",ps4SetDate:"Fecha de desbloqueo (vacío = ahora)",tsField:"Timestamp Unix (segundos)",
+ ps4EditDate:"Cambiar fecha de desbloqueo",ps4DeleteUnlock:"Eliminar desbloqueo",
+ ps4EditOk:"Actualizado",
+ jsonView:"Ver JSON",copy:"Copiar",copied:"Copiado",jsonExport:"Exportar JSON",jsonImport:"Importar JSON",jsonInvalid:"Archivo JSON no válido",jsonImported:"JSON cargado",ps4Update:"Actualizar",noDate:"sin fecha",setVersion:"Versión del set",trophiesLabel:"Trofeos",trophyGroups:"Grupos DLC",
+ unknown:"Trofeo desconocido"},
+"ar-AE":{unlock:"فتح",ui:"العربية",games:"الألعاب",refresh:"تحديث",search:"بحث...",
+ all:"الكل",unlocked:"مفتوحة",locked:"مغلقة",progress:"التقدم",
+ unlockAll:"فتح الكل",backup:"نسخة احتياطية",restore:"استعادة",
+ confirmUnlock:"فتح هذه الجائزة؟",confirmUnlockAll:"فتح جميع الجوائز المغلقة لهذه اللعبة؟",
+ yes:"نعم",cancel:"إلغاء",loading:"جار التحميل...",noGames:"لم يتم العثور على مجموعات جوائز.",
+ unlockedAt:"فُتحت",never:"مغلقة",filterLocked:"المغلقة فقط",
+ filterUnlocked:"المفتوحة فقط",backupOk:"تم إنشاء النسخة",restoreOk:"تمت الاستعادة",
+ baseGame:"اللعبة الأساسية",
+ unlockOk:"تم فتح الجائزة",lockOk:"تمت إعادة الجائزة",unlockAllOk:"تم فتح الجوائز",
+ error:"خطأ",type:"النوع",group:"المجموعة",of:"من",uiLang:"اللغة",metaLang:"لغة الجوائز",
+ viewGrouped:"مجموعات",viewFlat:"مسطح",viewTiles:"بلاط",viewRows:"قائمة",
+ totalProgress:"إجمالي التقدم",gameInfo:"معلومات اللعبة",close:"إغلاق",
+ confirmLockAll:"إعادة تعيين جميع الجوائز المفتوحة لهذه اللعبة؟",
+ exitConfirm:"إنهاء Trophy Info؟",exitTitle:"تم إنهاء Trophy Info",
+ exitMessage:"يمكنك إغلاق علامة التبويب هذه الآن.",
+ gameCount:"{n} مجموعة جوائز",gamesError:"فشل تحميل الألعاب: {e}",
+ gameRunning:"توجد لعبة قيد التشغيل — أغلقها قبل تعديل الجوائز.",
+ lockAll:"حذف جميع عمليات الفتح",lockAllOk:"تم حذف عمليات الفتح",
+ noTrophies:"لا توجد جوائز.",tsInvalid:"تاريخ غير صالح",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Scan:"فحص",ps4Hint:"حدد مجلد EXPORT المنسوخ من PS4 (يحتوي على TROPHY/<uid>_<NPWR...>). فارغ — فحص نقاط التثبيت الشائعة.",
+ ps4NoSets:"لم يتم العثور على مجموعات تصدير جوائز PS4.",ps4Import:"استيراد إلى PS5…",
+ ps4ImportTitle:"استيراد جوائز PS4 إلى لعبة PS5",
+ ps4ImportText:"تُطابق الجوائز المفتوحة حسب المعرّف. تُكتب فقط الجوائز المغلقة PS5؛ لا يُحذف شيء.",
+ ps4SelectGame:"لعبة PS5 الهدف",ps4KeepTs:"الاحتفاظ بتواريخ الفتح الأصلية",
+ ps4ImportOk:"تم الاستيراد: أُضيفت {a}، كانت موجودة {k}، بلا مقابل {m}",
+ ps4AutoBackup:"تم إنشاء نسخة احتياطية .bak تلقائيًا",
+ ps4Edit:"تعديل الجائزة",ps4SetDate:"تاريخ الفتح (فارغ = الآن)",tsField:"طابع زمني Unix (ثوانٍ)",
+ ps4EditDate:"تغيير تاريخ الفتح",ps4DeleteUnlock:"حذف الفتح",
+ ps4EditOk:"تم التحديث",
+ jsonView:"عرض JSON",copy:"نسخ",copied:"تم النسخ",jsonExport:"تصدير JSON",jsonImport:"استيراد JSON",jsonInvalid:"ملف JSON غير صالح",jsonImported:"تم تحميل JSON",ps4Update:"تحديث",noDate:"بدون تاريخ",setVersion:"إصدار المجموعة",trophiesLabel:"الجوائز",trophyGroups:"مجموعات DLC",
+ unknown:"جائزة غير معروفة"},
+"zh-Hans":{ui:"简体中文",games:"游戏",refresh:"刷新",search:"搜索...",
+ all:"全部",unlocked:"已解锁",locked:"未解锁",progress:"进度",
+ unlockAll:"全部解锁",backup:"备份",restore:"恢复",
+ confirmUnlock:"解锁此奖杯？",confirmUnlockAll:"解锁此游戏的所有未解锁奖杯？",
+ yes:"是",cancel:"取消",loading:"加载中...",noGames:"未找到奖杯组。",
+ unlockedAt:"解锁于",never:"未解锁",filterLocked:"仅未解锁",
+ filterUnlocked:"仅已解锁",backupOk:"备份完成",restoreOk:"恢复完成",
+ baseGame:"主游戏",
+ unlockOk:"奖杯已解锁",lockOk:"奖杯已重置",unlockAllOk:"奖杯已解锁",
+ error:"错误",type:"类型",group:"组",of:"/",uiLang:"界面语言",metaLang:"奖杯语言",
+ viewGrouped:"分组",viewFlat:"平铺",viewTiles:"网格",viewRows:"列表",
+ totalProgress:"总进度",gameInfo:"游戏信息",close:"关闭",
+ confirmLockAll:"重置此游戏的所有已解锁奖杯？",
+ exitConfirm:"终止 Trophy Info？",exitTitle:"Trophy Info 已终止",
+ exitMessage:"现在可以关闭此浏览器标签页。",
+ gameCount:"{n} 个奖杯组",gamesError:"加载游戏失败：{e}",
+ gameRunning:"有游戏正在运行 — 请先关闭它再修改奖杯。",
+ lockAll:"删除所有解锁记录",lockAllOk:"解锁记录已删除",
+ noTrophies:"没有奖杯。",tsInvalid:"日期无效",
+ tabGames:"PS5",tabPs4:"PS4",
+ ps4Scan:"扫描",ps4Hint:"指定从 PS4 复制的 EXPORT 文件夹（包含 TROPHY/<uid>_<NPWR...>）。留空则探测常见挂载点。",
+ ps4NoSets:"未找到 PS4 奖杯导出组。",ps4Import:"导入到 PS5…",
+ ps4ImportTitle:"将 PS4 奖杯导入 PS5 游戏",
+ ps4ImportText:"已解锁的奖杯按 ID 匹配。仅写入未解锁的 PS5 奖杯；不会删除任何内容。",
+ ps4SelectGame:"目标 PS5 游戏",ps4KeepTs:"保留原始解锁日期",
+ ps4ImportOk:"导入完成：新增 {a}，已有 {k}，无对应 {m}",
+ ps4AutoBackup:"已自动创建 .bak 备份",
+ ps4Edit:"编辑奖杯",ps4SetDate:"解锁日期（空 = 现在）",tsField:"Unix 时间戳（秒）",
+ ps4EditDate:"更改解锁日期",ps4DeleteUnlock:"删除解锁记录",
+ ps4EditOk:"已更新",
+ jsonView:"查看 JSON",copy:"复制",copied:"已复制",jsonExport:"导出 JSON",jsonImport:"导入 JSON",jsonInvalid:"JSON 文件无效",jsonImported:"JSON 已加载",ps4Update:"更新",noDate:"未设置日期",setVersion:"奖杯集版本",trophiesLabel:"奖杯",trophyGroups:"DLC 分组",
+ unknown:"未知奖杯"}
+};
+/* ==================== profile (fake engine) i18n ==================== */
+/* merged into I18N so T() finds them; missing languages fall back to en-US */
+const PROF_I18N = {
+"en-US":{tabProfile:"Profile",profEngine:"Fake engine",profHosts:"Hosts",
+ profHooked:"Hooked",profAuto:"Auto",profFwd:"via auto engine",profReal:"Real profile",
+ profEff:"Fake (effective)",profLevel:"Level",profProg:"Progress",
+ profTier:"Tier",profPt:"Platinum",profGd:"Gold",profSv:"Silver",
+ profBr:"Bronze",profPts:"Points",tier1:"Bronze",tier2:"Silver",
+ tier3:"Gold",tier4:"Platinum",profSetLvl:"Apply level",tierHint:"Scroll to change tier",
+ profReset:"Reset",profCounts:"Trophy counts",
+ profApplyCounts:"Apply counts",profApplyPts:"Set by points",
+ profApplyTier:"Apply tier",profAutoTier:"Level and tier calculated automatically",
+ profTierAuto:"Auto (from level)",
+ profAutoLbl:"Auto recalc level from counts",profAccid:"Fake accountId",
+ profOff:"Disable fake (restore real)",profSetOk:"Applied",
+ profOffOk:"Fake disabled",profNoEngine:"Fake engine not running"},
+"ru-RU":{tabProfile:"Профиль",profEngine:"Фейк-движок",profHosts:"Хостов",
+ profHooked:"Подключено",profAuto:"Авто",profFwd:"через auto-движок",profReal:"Реальный профиль",
+ profEff:"Фейк (действующий)",profLevel:"Уровень",profProg:"Прогресс",
+ profTier:"Ранг",profPt:"Платина",profGd:"Золото",profSv:"Серебро",
+ profBr:"Бронза",profPts:"Очки",tier1:"Бронза",tier2:"Серебро",
+ tier3:"Золото",tier4:"Платина",profSetLvl:"Применить уровень",tierHint:"Колесо мыши — сменить тиры",
+ profReset:"Сброс",profCounts:"Счётчики трофеев",
+ profApplyCounts:"Применить счётчики",profApplyPts:"Задать очками",
+ profApplyTier:"Применить ранг",profAutoTier:"Уровень и ранг считаются автоматически",
+ profTierAuto:"Авто (из уровня)",
+ profAutoLbl:"Автопересчёт уровня по счётчикам",
+ profAccid:"Фейк accountId",
+ profOff:"Выключить фейк (вернуть реальное)",profSetOk:"Применено",
+ profOffOk:"Фейк выключен",profNoEngine:"Фейк-движок не запущен"},
+"de-DE":{tabProfile:"Profil",profEngine:"Fake-Engine",profHosts:"Hosts",
+ profHooked:"Verbunden",profAuto:"Auto",profFwd:"über Auto-Engine",profReal:"Echtes Profil",
+ profEff:"Fake (aktiv)",profLevel:"Stufe",profProg:"Fortschritt",
+ profTier:"Rang",profPt:"Platin",profGd:"Gold",profSv:"Silber",
+ profBr:"Bronze",profPts:"Punkte",tier1:"Bronze",tier2:"Silber",
+ tier3:"Gold",tier4:"Platin",profSetLvl:"Stufe anwenden",tierHint:"Mausrad ändert die Stufe",
+ profReset:"Zurücksetzen",profCounts:"Trophäenzähler",
+ profApplyCounts:"Zähler anwenden",profApplyPts:"Nach Punkten setzen",
+ profApplyTier:"Rang anwenden",profAutoTier:"Level und Rang automatisch berechnen",
+ profAutoLbl:"Stufe automatisch neu berechnen",
+ profAccid:"Fake-Konto-ID",
+ profOff:"Fake deaktivieren (echt wiederherstellen)",
+ profSetOk:"Angewendet",profOffOk:"Fake deaktiviert",
+ profNoEngine:"Fake-Engine läuft nicht"},
+"fr-FR":{tabProfile:"Profil",profEngine:"Moteur factice",profHosts:"Hôtes",
+ profHooked:"Connectés",profAuto:"Auto",profFwd:"via le moteur auto",profReal:"Profil réel",
+ profEff:"Factice (effectif)",profLevel:"Niveau",profProg:"Progression",
+ profTier:"Rang",profPt:"Platine",profGd:"Or",profSv:"Argent",
+ profBr:"Bronze",profPts:"Points",tier1:"Bronze",tier2:"Argent",
+ tier3:"Or",tier4:"Platine",profSetLvl:"Appliquer le niveau",tierHint:"Molette pour changer le palier",
+ profReset:"Réinitialiser",profCounts:"Compteurs de trophées",
+ profApplyCounts:"Appliquer les compteurs",
+ profApplyPts:"Définir par points",
+ profApplyTier:"Appliquer le palier",profAutoTier:"Niveau et palier calculés automatiquement",
+ profAutoLbl:"Recalcul auto du niveau",profAccid:"ID de compte factice",
+ profOff:"Désactiver le fake (rétablir le réel)",profSetOk:"Appliqué",
+ profOffOk:"Fake désactivé",profNoEngine:"Moteur factice inactif"},
+"it-IT":{tabProfile:"Profilo",profEngine:"Motore finto",profHosts:"Host",
+ profHooked:"Collegati",profAuto:"Auto",profFwd:"tramite motore auto",profReal:"Profilo reale",
+ profEff:"Finto (effettivo)",profLevel:"Livello",profProg:"Progresso",
+ profTier:"Grado",profPt:"Platino",profGd:"Oro",profSv:"Argento",
+ profBr:"Bronzo",profPts:"Punti",tier1:"Bronzo",tier2:"Argento",
+ tier3:"Oro",tier4:"Platino",profSetLvl:"Applica livello",tierHint:"Rotella per cambiare il grado",
+ profReset:"Reimposta",profCounts:"Contatori trofei",
+ profApplyCounts:"Applica contatori",profApplyPts:"Imposta per punti",
+ profApplyTier:"Applica grado",profAutoTier:"Livello e grado calcolati automaticamente",
+ profAutoLbl:"Ricalcolo automatico del livello",
+ profAccid:"ID account finto",
+ profOff:"Disattiva il finto (ripristina il reale)",
+ profSetOk:"Applicato",profOffOk:"Finto disattivato",
+ profNoEngine:"Motore finto non attivo"},
+"es-ES":{tabProfile:"Perfil",profEngine:"Motor falso",profHosts:"Hosts",
+ profHooked:"Conectados",profAuto:"Auto",profFwd:"vía motor auto",profReal:"Perfil real",
+ profEff:"Falso (efectivo)",profLevel:"Nivel",profProg:"Progreso",
+ profTier:"Rango",profPt:"Platino",profGd:"Oro",profSv:"Plata",
+ profBr:"Bronce",profPts:"Puntos",tier1:"Bronce",tier2:"Plata",
+ tier3:"Oro",tier4:"Platino",profSetLvl:"Aplicar nivel",tierHint:"Rueda para cambiar el rango",
+ profReset:"Restablecer",profCounts:"Contadores de trofeos",
+ profApplyCounts:"Aplicar contadores",profApplyPts:"Fijar por puntos",
+ profApplyTier:"Aplicar rango",profAutoTier:"Nivel y rango calculados automáticamente",
+ profAutoLbl:"Recálculo automático del nivel",
+ profAccid:"ID de cuenta falsa",
+ profOff:"Desactivar falso (restaurar real)",profSetOk:"Aplicado",
+ profOffOk:"Falso desactivado",profNoEngine:"Motor falso no activo"},
+"ar-AE":{tabProfile:"الملف",profEngine:"محرك زائف",profHosts:"المضيفون",
+ profHooked:"متصلة",profAuto:"تلقائي",profFwd:"عبر المحرك التلقائي",profReal:"الملف الحقيقي",
+ profEff:"الزائف (الفعلي)",profLevel:"المستوى",profProg:"التقدم",
+ profTier:"الرتبة",profPt:"بلاتيني",profGd:"ذهبي",profSv:"فضي",
+ profBr:"برونزي",profPts:"النقاط",tier1:"برونزي",tier2:"فضي",
+ tier3:"ذهبي",tier4:"بلاتيني",profSetLvl:"تطبيق المستوى",tierHint:"عجلة الفأرة لتغيير الرتبة",
+ profReset:"إعادة تعيين",profCounts:"عدادات الجوائز",
+ profApplyCounts:"تطبيق العدادات",profApplyPts:"تعيين بالنقاط",
+ profApplyTier:"تطبيق الرتبة",profAutoTier:"حساب المستوى والرتبة تلقائياً",
+ profAutoLbl:"إعادة حساب المستوى تلقائياً",
+ profAccid:"معرف حساب زائف",
+ profOff:"تعطيل الزائف (استعادة الحقيقي)",profSetOk:"تم التطبيق",
+ profOffOk:"تم تعطيل الزائف",profNoEngine:"المحرك الزائف غير متاح"},
+"zh-Hans":{tabProfile:"档案",profEngine:"虚拟引擎",profHosts:"主机",
+ profHooked:"已挂钩",profAuto:"自动",profFwd:"经由自动引擎",profReal:"真实档案",
+ profEff:"虚拟（生效）",profLevel:"等级",profProg:"进度",
+ profTier:"段位",profPt:"白金",profGd:"金",profSv:"银",
+ profBr:"铜",profPts:"点数",tier1:"铜",tier2:"银",
+ tier3:"金",tier4:"白金",profSetLvl:"应用等级",tierHint:"滚轮切换段位",
+ profReset:"重置",profCounts:"奖杯计数",
+ profApplyCounts:"应用计数",profApplyPts:"按点数设置",
+ profApplyTier:"应用段位",profAutoTier:"等级与段位自动计算",
+ profAutoLbl:"按计数自动重算等级",profAccid:"虚拟账户 ID",
+ profOff:"关闭虚拟（恢复真实）",profSetOk:"已应用",
+ profOffOk:"虚拟已关闭",profNoEngine:"虚拟引擎未运行"}
+};
+for(const l in PROF_I18N) Object.assign(I18N[l] || (I18N[l] = {}), PROF_I18N[l]);
+const LANGS = Object.keys(I18N);
+let uiLang = null;
+function detectLang(){
+  for(const l of navigator.languages || [navigator.language]){
+    if(I18N[l]) return l;
+    const base = (l||"").split("-")[0];
+    const hit = LANGS.find(k => k.split("-")[0] === base);
+    if(hit) return hit;
+  }
+  return "en-US";
+}
+function T(key){ return (I18N[uiLang] && I18N[uiLang][key]) || I18N["en-US"][key] || key; }
+document.documentElement.dir = (uiLang === "ar-AE") ? "rtl" : "ltr";
+
+/* ============================ state ============================ */
+const $ = id => document.getElementById(id);
+let games = [], gamesSorted = [], currentNpwr = null, currentData = null,
+    currentMeta = null,
+    currentConf = null, currentIconMap = {}, metaLangs = [], metaLang = null,
+    filter = "all", searchTerm = "",
+    ps4Sets = [], ps4Current = null, ps4Scanned = false,
+    terminated = false;
+const pad2 = n => String(n).padStart(2,"0");
+const esc = s => (s||"").replace(/[&<>\x22]/g, c =>
+  ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ICONS = {
+  power:'<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/>',
+  moon:'<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  rows:'<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/>',
+  grid:'<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
+  lang:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3z"/>',
+  refresh:'<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>',
+  back:'<path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/>',
+  bolt:'<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',
+  trash:'<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/>',
+  save:'<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/>',
+  undo:'<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/>',
+  search:'<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  imp:'<path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 21h16"/>',
+ exp:'<path d="M12 21V9"/><path d="M7 14l5-5 5 5"/><path d="M4 3h16"/>',
+ eye:'<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/><path d="m5 5 14 14"/>',
+ trophy:'<path d="M8 21h8"/><path d="M12 17v4"/><path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M7 6H4a3 3 0 0 0 3 4"/><path d="M17 6h3a3 3 0 0 1-3 4"/>',
+ code:'<path d="m8 8-4 4 4 4"/><path d="m16 8 4 4-4 4"/>',
+ copy:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+  close:'<path d="M18 6 6 18"/><path d="M6 6l12 12"/>',
+  gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
+};
+function iconSvg(name){
+  return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]||""}</svg>`;
+}
+
+/* ---------- flags (inline SVG, one per UI locale) ---------- */
+function flagSvg(code){
+  const R = (x,y,w,h,f) =>
+    `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${f}"/>`;
+  const H3 = (a,b,c) =>   /* three horizontal stripes */
+    R(0,0,60,12,a)+R(0,12,60,12,b)+R(0,24,60,12,c);
+  const V3 = (a,b,c) =>   /* three vertical stripes */
+    R(0,0,20,30,a)+R(20,0,20,30,b)+R(40,0,20,30,c);
+  const nord = (bg,cross,inner) =>  /* nordic cross */
+    R(0,0,60,30,bg)+R(17,0,9,30,cross)+
+    (inner?R(0,11,60,8,inner)+R(17,0,9,30,cross):R(0,11,60,8,cross));
+  const map = {
+    "en-US": R(0,0,60,30,"#012169")+R(0,11,60,8,"#fff")+R(17,0,9,30,"#fff")+
+             R(0,13,60,4,"#C8102E")+R(19,0,5,30,"#C8102E"),
+    "ru-RU": H3("#fff","#0039A6","#D52B1E"),
+    "de-DE": H3("#000","#DD0000","#FFCE00"),
+    "fr-FR": V3("#0055A4","#fff","#EF4135"),
+    "it-IT": V3("#009246","#fff","#CE2B37"),
+    "es-ES": R(0,0,60,30,"#AA151B")+R(0,7.5,60,15,"#F1BF00"),
+    "ar-AE": R(0,0,60,10,"#00732F")+R(0,10,60,10,"#fff")+
+             R(0,20,60,10,"#000")+R(0,0,15,30,"#FF0000"),
+    "zh-Hans": R(0,0,60,30,"#DE2910")+
+             '<path d="M10 5l1.8 5.5H6.5l4.6 3.4-1.8 5.5L14 16l4.7 3.4-1.8-5.5 4.6-3.4h-5.3L14 5z" fill="#FFDE00" transform="scale(.8) translate(2 3)"/>'
+  };
+  const body = map[code] || R(0,0,60,30,"#888");
+  return '<svg viewBox="0 0 60 30" aria-hidden="true" preserveAspectRatio="none">' +
+         body + "</svg>";
+}
+const CHECK_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+  '<path d="M4 12.5l5.5 5.5L20 6.5"/></svg>';
+
+/* ---------- theme (light/dark, cookie-backed like Game Compressor) ---------- */
+function setCookie(name, value, days){
+  document.cookie = name + "=" + encodeURIComponent(value) +
+    ";max-age=" + (days * 86400) + ";path=/";
+}
+function getCookie(name){
+  const m = document.cookie.match(new RegExp("(?:^|;\\s*)" + name + "=([^;]*)"));
+  try{ return m ? decodeURIComponent(m[1]) : ""; }catch(e){ return ""; }
+}
+function normalizeTheme(v){ return String(v||"").toLowerCase() === "dark" ? "dark" : "light"; }
+function applyTheme(theme){
+  const t = normalizeTheme(theme);
+  document.documentElement.classList.toggle("theme-dark", t === "dark");
+  document.documentElement.classList.toggle("theme-light", t !== "dark");
+  document.body.classList.toggle("theme-dark", t === "dark");
+  document.body.classList.toggle("theme-light", t !== "dark");
+  setCookie("ti_theme", t, 365);
+  $("theme-dark").classList.toggle("is-selected", t === "dark");
+  $("theme-light").classList.toggle("is-selected", t === "light");
+}
+/* ---------- view options: grouping + layout (cookie-backed) ---------- */
+let viewGrouping = "flat";     /* grouped | flat */
+let viewLayout = "tiles";      /* tiles | rows */
+function applyViewPrefs(){
+  document.body.classList.toggle("view-flat", viewGrouping === "flat");
+  document.body.classList.toggle("view-rows", viewLayout === "rows");
+  setCookie("ti_grouping", viewGrouping, 365);
+  setCookie("ti_layout", viewLayout, 365);
+  const seg = (on, a, b) => {
+    $(a).classList.toggle("active", on === a);
+    $(b).classList.toggle("active", on === b);
+  };
+  seg(viewGrouping === "grouped" ? "btn-view-grouped" : "btn-view-flat",
+      "btn-view-grouped", "btn-view-flat");
+  seg(viewLayout === "tiles" ? "btn-view-tiles" : "btn-view-rows",
+      "btn-view-tiles", "btn-view-rows");
+}
+/* ---------- terminate ---------- */
+function showTerminatedScreen(){
+  terminated = true;
+  const btn = $("btn-terminate");
+  if(btn){ btn.disabled = true; }
+  const app = $("app");
+  app.classList.add("is-terminated");
+  app.innerHTML =
+    '<div class="terminated-screen" role="status">' +
+    '<div class="terminated-icon">' + iconSvg("power") + '</div>' +
+    '<h2 class="terminated-title">' + esc(T("exitTitle")) + '</h2>' +
+    '<p class="terminated-copy">' + esc(T("exitMessage")) + '</p></div>';
+}
+function requestShutdownAfterTerminate(){
+  /* same scheme as Game Compressor: the iframe keeps the request alive
+     even when the payload tears the server down mid-response */
+  const url = "/api/control/shutdown?removeTile=1&t=" +
+    encodeURIComponent(Date.now());
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.style.display = "none";
+  frame.src = url;
+  document.body.appendChild(frame);
+  setTimeout(() => { fetch(url, {method:"POST", cache:"no-store"}).catch(()=>null); }, 250);
+}
+function terminateProgram(){
+  if(!confirm(T("exitConfirm"))) return;
+  $("btn-terminate").disabled = true;
+  requestShutdownAfterTerminate();
+  showTerminatedScreen();
+}
+
+/* ---------- settings (launcher tile + .bak cleanup) ---------- */
+function settingsIsOpen(){ return !$("settings-modal").classList.contains("hidden"); }
+function closeSettings(){ $("settings-modal").classList.add("hidden"); }
+function setBakLine(n, bytes){
+  $("set-bak-state").textContent = n ?
+    T("setBakFound").replace("{n}", n)
+                    .replace("{kb}", Math.max(1, Math.round(bytes / 1024))) :
+    T("setBakNone");
+  $("set-bak-clean").classList.toggle("hidden", !n);
+}
+async function openSettings(){
+  try{
+    const s = await api("/api/ti/settings");
+    $("set-tile").checked = !!s.tile;
+    $("set-tile-lang").checked = !!s.tileLang;
+    $("set-tile-state").textContent =
+      s.installed ? T("setTileInstalled") : T("setTileAbsent");
+    /* the tile can only be removed while it is actually installed */
+    $("set-uninstall").classList.toggle("hidden", !s.installed);
+    setBakLine(s.baks || 0, s.bakBytes || 0);
+  }catch(e){ errToast(e); return; }
+  $("settings-modal").classList.remove("hidden");
+}
+$("btn-settings").onclick = openSettings;
+$("set-close").onclick = () => closeSettings();
+$("settings-modal").addEventListener("click", e => {
+  if(e.target === $("settings-modal")) closeSettings();
+});
+$("set-tile").onchange = async () => {
+  const on = $("set-tile").checked ? 1 : 0;
+  try{
+    const r = await api("/api/ti/settings?tile=" + on, {method:"POST"});
+    toast(on ? T("setTileOn") : T("setTileOff"));
+    $("set-tile-state").textContent =
+      r.installed ? T("setTileInstalled") : T("setTileAbsent");
+    $("set-uninstall").classList.toggle("hidden", !r.installed);
+  }catch(e){
+    $("set-tile").checked = !on;   /* revert on failure */
+    errToast(e);
+  }
+};
+/* v0.7: tile title language - English-only instead of the localized
+ * manifest; a change with the tile installed forces a reinstall */
+$("set-tile-lang").onchange = async () => {
+  const en = $("set-tile-lang").checked ? 1 : 0;
+  try{
+    const r = await api("/api/ti/settings?tileLang=" + en, {method:"POST"});
+    toast(T("setTileLangOk"));
+    if(r.reinstalled) toast(T("setTileLangRe"));
+    $("set-tile-state").textContent =
+      r.installed ? T("setTileInstalled") : T("setTileAbsent");
+    $("set-uninstall").classList.toggle("hidden", !r.installed);
+  }catch(e){
+    $("set-tile-lang").checked = !en;  /* revert on failure */
+    errToast(e);
+  }
+};
+$("set-bak-clean").onclick = async () => {
+  if(!await confirmDlg(T("setBakClean"), T("setBakConfirm"))) return;
+  try{
+    const r = await api("/api/ti/bakclean", {method:"POST"});
+    toast(T("setBakCleanOk").replace("{n}", r.removed || 0));
+    setBakLine(0, 0);
+  }catch(e){ errToast(e); }
+};
+/* v0.7: engine memory dump (dmap, honest channel) - the engine's
+ * /dmem route proxied through /api/ti/eng; the reply is plain text */
+function setDumpLabels(){
+  $("set-dump").textContent = T("setDump");
+  $("set-pdump").textContent = T("setPDump");
+  $("set-uninstall").textContent = T("setUninstall");
+  $("set-tile-lang-label").textContent = T("setTileLang");
+}
+$("set-dump").onclick = async () => {
+  const r = await dlg(T("setDump"), {
+    text: T("setDumpHint"),
+    input: true,
+    inputLabel: T("setDumpAddr"),
+    ok: T("yes")
+  });
+  if(!r.ok) return;
+  /* "0x881234000 256" -> addr + optional length (default 256) */
+  const parts = String(r.ts || "").trim().split(/[\s,]+/).filter(Boolean);
+  if(!parts.length){
+    toast(T("error") + ": " + T("setDumpAddr"));
+    return;
+  }
+  let addr = parts[0].replace(/^0x/i, "");
+  if(!/^[0-9a-f]+$/i.test(addr)){
+    toast(T("error") + ": " + T("setDumpAddr"));
+    return;
+  }
+  const len = Math.max(1, Math.min(256, parseInt(parts[1], 10) || 256));
+  try{
+    const resp = await fetch(`/api/ti/eng?path=/dmem&addr=${addr}&len=${len}`);
+    if(!resp.ok){
+      let msg = "HTTP " + resp.status;
+      try{ const j = await resp.json(); if(j.error) msg = j.error; }catch(_e){}
+      throw new Error(msg);
+    }
+    showJson(T("setDump"), await resp.text());
+  }catch(e){ errToast(e); }
+};
+/* v0.7: full process memory dump (kernel-11.20-data.bin style) - starts
+ * the engine's /pdump via the read-only proxy and polls the progress */
+let pdumpTimer = null;
+$("set-pdump").onclick = async () => {
+  try{
+    const t = await fetch("/api/ti/eng?path=/pdump").then(r => r.text());
+    toast(t.trim());
+    clearTimeout(pdumpTimer);
+    const poll = async () => {
+      try{
+        const s = JSON.parse(await fetch("/api/ti/eng?path=/pdump&stat=1")
+          .then(r => r.text()));
+        if(s.running){
+          toast(T("setPDumpProg")
+            .replace("{d}", Math.round((s.done || 0) / 1048576))
+            .replace("{t}", Math.round((s.total || 0) / 1048576)));
+          pdumpTimer = setTimeout(poll, 2000);
+        } else if(s.done){
+          toast(s.ok ? T("setPDumpOk").replace("{p}", s.path || "?")
+                      : T("error") + ": " + (s.err || "pdump failed"));
+        }
+      }catch(e){ errToast(e); }
+    };
+    pdumpTimer = setTimeout(poll, 2000);
+  }catch(e){ errToast(e); }
+};
+/* v0.7: remove the home-screen tile AND persist tile=0 (the payload
+ * would reinstall the tile on the next start otherwise) */
+$("set-uninstall").onclick = async () => {
+  if(!await confirmDlg(T("setUninstall"), T("setUninstallConfirm"))) return;
+  try{
+    await api("/api/ti/uninstall", {method:"POST"});
+    toast(T("setUninstallOk"));
+    $("set-uninstall").classList.add("hidden");
+    $("set-tile").checked = false;
+    $("set-tile-state").textContent = T("setTileAbsent");
+  }catch(e){ errToast(e); }
+};
+
+function toast(msg){
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  setTimeout(()=>t.classList.remove("show"), 2500);
+}
+function errToast(e){
+  toast(String(e.message).includes("game is running") ? T("gameRunning")
+                                                      : T("error") + ": " + e.message);
+}
+async function api(path, opts){
+  const r = await fetch(path, opts);
+  const j = await r.json().catch(()=>({ok:false,error:"HTTP "+r.status}));
+  if(!j.ok) throw new Error(j.error || ("HTTP "+r.status));
+  return j;
+}
+function tsToDate(us){
+  if(!us) return "";
+  try{
+    /* us: RtcTick — microseconds since 0001-01-01 (JSON number,
+     * may exceed 2^53) -> epoch ms = (us - 62135596800e6) / 1000 */
+    const ms = Number((BigInt(us) - 62135596800000000n) / 1000n);
+    const d = new Date(ms);
+    return isNaN(d.getTime()) ? "" : d.toLocaleString();
+  }catch(e){ return ""; }
+}
+const GRADE = {P:"g-P",G:"g-G",S:"g-S",B:"g-B"};
+/* meta row: grade badge on its own line, full date+time on one line below */
+function tmetaHtml(grade, gradeKey, dateStr){
+  const when =
+    `<span class="t-when"><span class="t-date">${esc(dateStr || "—")}</span></span>`;
+  const badge = gradeKey ?
+    `<span class="grade ${GRADE[gradeKey]||""}">${esc(grade)}</span>` :
+    `<span class="grade">${esc(grade)}</span>`;
+  return `<div class="tmeta">${badge}${when}</div>`;
+}
+const GRADE_NAME = {
+  "en-US":["Platinum","Gold","Silver","Bronze"],
+  "ru-RU":["Платиновый","Золотой","Серебряный","Бронзовый"],
+  "de-DE":["Platin","Gold","Silber","Bronze"],
+  "fr-FR":["Platine","Or","Argent","Bronze"],
+  "es-ES":["Platino","Oro","Plata","Bronce"],
+  "it-IT":["Platino","Oro","Argento","Bronzo"],
+  "ar-AE":["بلاتيني","ذهبي","فضي","برونزي"],
+  "zh-Hans":["白金","黄金","白银","青铜"]
+};
+function gradeName(g){ const a = GRADE_NAME[uiLang] || GRADE_NAME["en-US"];
+  return ({P:a[0],G:a[1],S:a[2],B:a[3]})[g] || g; }
+
+/* ============================ i18n ui ============================ */
+function applyI18n(){
+  $("btn-refresh").title = T("refresh");
+  $("btn-refresh").innerHTML = iconSvg("refresh");
+  $("search").placeholder = T("search");
+  $("btn-unlock-all").innerHTML = iconSvg("bolt") + "<span>" + esc(T("unlockAll")) + "</span>";
+  $("btn-lock-all").innerHTML = iconSvg("trash") + "<span>" + esc(T("lockAll")) + "</span>";
+  $("btn-backup").innerHTML = iconSvg("save") + "<span>" + esc(T("backup")) + "</span>";
+  $("btn-restore").innerHTML = iconSvg("undo") + "<span>" + esc(T("restore")) + "</span>";
+  $("btn-filter-locked").textContent = T("locked");
+  $("btn-filter-unlocked").textContent = T("unlocked");
+  $("btn-filter-all").textContent = T("all");
+  $("t-search").placeholder = T("search");
+  $("tab-games").textContent = T("tabGames");
+  $("tab-ps4").textContent = T("tabPs4");
+  $("tab-profile").textContent = T("tabProfile");
+  $("prof-real-title").textContent = T("profReal");
+  $("prof-eff-title").textContent = T("profEff");
+  $("prof-sliders-title").textContent =
+    T("profLevel") + " / " + T("profProg") + " / " + T("profTier");
+  $("prof-counts-title").textContent = T("profCounts");
+  $("p-lvl-lbl").textContent = T("profLevel");
+  $("p-prog-lbl").textContent = T("profProg");
+  $("p-tier-lbl").textContent = T("profTier");
+  $("p-pts-lbl").textContent = T("profPts");
+  tierDdFill();
+  tierRender();
+  $("btn-prof-lvl").innerHTML =
+    iconSvg("bolt") + "<span>" + esc(T("profSetLvl")) + "</span>";
+  $("btn-prof-lvl-off").textContent = T("profReset");
+  $("btn-prof-tier-off").textContent = T("profReset");
+  $("btn-prof-counts").innerHTML =
+    iconSvg("bolt") + "<span>" + esc(T("profApplyCounts")) + "</span>";
+  $("btn-prof-counts-off").textContent = T("profReset");
+  $("btn-prof-pts").textContent = T("profApplyPts");
+  $("p-auto-lbl").textContent = T("profAutoLbl");
+  $("btn-prof-off").innerHTML =
+    iconSvg("undo") + "<span>" + esc(T("profOff")) + "</span>";
+  setDumpLabels();
+  $("btn-ps4-scan").innerHTML = iconSvg("search") + "<span>" + esc(T("ps4Scan")) + "</span>";
+  $("ps4-hint").textContent = T("ps4Hint");
+  $("ps4-no-sets").textContent = T("ps4NoSets");
+  $("btn-ps4-import").innerHTML = iconSvg("imp") + "<span>" + esc(T("ps4Import")) + "</span>";
+  $("btn-lang").title = T("uiLang");
+  $("btn-lang").innerHTML = ICONS.lang ? iconSvg("lang") : "🌐";
+  $("btn-lang").setAttribute("aria-haspopup", "menu");
+  $("btn-settings").title = T("settings");
+  $("btn-settings").innerHTML = iconSvg("gear");
+  $("set-title").textContent = T("settings");
+  $("set-close").title = T("close");
+  $("set-close").innerHTML = iconSvg("close");
+  $("set-tile-label").textContent = T("setTile");
+  $("set-bak-clean").textContent = T("setBakClean");
+  $("btn-terminate").title = T("exitConfirm") || "Exit";
+  $("btn-terminate").innerHTML = iconSvg("power");
+  $("btn-view-grouped").textContent = T("viewGrouped");
+  $("btn-view-flat").textContent = T("viewFlat");
+  $("btn-view-tiles").textContent = T("viewTiles");
+  $("btn-view-rows").textContent = T("viewRows");
+  $("theme-dark").title = "Dark";
+  $("theme-dark").innerHTML = iconSvg("moon");
+  $("theme-light").title = "Light";
+  $("theme-light").innerHTML = iconSvg("sun");
+  $("dlg-cancel").textContent = T("cancel");
+  $("dlg-ok").textContent = T("yes");
+  $("dlg-close").title = T("close");
+  $("dlg-close").innerHTML = iconSvg("close");
+  $("npwr-close").title = T("close");
+  $("npwr-close").innerHTML = iconSvg("close");
+  $("game-icon-btn").title = T("gameInfo");
+  $("sp-title").textContent = T("totalProgress");
+  $("btn-json").innerHTML = iconSvg("code");
+$("btn-json").title = T("jsonView");
+  $("btn-json-copy").innerHTML = iconSvg("copy") + "<span>" + esc(T("copy")) + "</span>";
+  $("btn-json-export").innerHTML = iconSvg("exp") + "<span>" + esc(T("jsonExport")) + "</span>";
+  $("btn-json-import").innerHTML = iconSvg("imp") + "<span>" + esc(T("jsonImport")) + "</span>";
+  $("json-close").title = T("close");
+  $("json-close").innerHTML = iconSvg("close");
+  $("json-title").textContent = T("jsonView");
+  document.documentElement.dir = (uiLang === "ar-AE") ? "rtl" : "ltr";
+}
+
+/* ============================ games list ============================ */
+function gameTitle(npwr){
+  const g = games.find(x => x.npwr === npwr);
+  return (g && g.title) || npwr;
+}
+async function loadGames(){
+  $("games").innerHTML = `<p style="color:var(--muted)">${T("loading")}</p>`;
+  try{
+    const j = await api("/api/ti/games");
+    games = j.games;
+  }catch(e){
+    $("games").innerHTML = `<p style="color:var(--danger)">${
+      esc(T("gamesError").replace("{e}", e.message))}</p>`;
+    return;
+  }
+  renderGames();
+  renderTotalProgress();
+  /* no back button: open the first (or current) game automatically;
+     "first" = the top of the sorted list the user actually sees */
+  const known = games.some(g => g.npwr === currentNpwr);
+  const firstNpwr = gamesSorted.length ? gamesSorted[0].npwr :
+    (games.length ? games[0].npwr : null);
+  if(!known && firstNpwr) openGame(firstNpwr);
+  markSelectedGame();
+  fixMissingCounts();
+}
+/* games with no progress file report records=0 ("0 of 0") in the list:
+ * fetch the trophy conf to learn the real total; unlocked stays as-is */
+async function fixMissingCounts(){
+  const missing = games.filter(g => !g.records);
+  if(!missing.length) return;
+  await Promise.all(missing.map(async g => {
+    try{
+      const j = await api("/api/ti/conf?npwr=" + g.npwr);
+      const n = confTrophies(JSON.parse(j.data)).length;
+      if(n > 0){ g.records = n; g.hasData = true; }
+    }catch(e){ /* keep 0/0 when the conf is unavailable */ }
+  }));
+  renderGames();
+  renderTotalProgress();
+  markSelectedGame();
+}
+/* sidebar progress: totals across ALL games */
+/* ============================ icon cache ============================ */
+/* every icon is fetched once and kept as an object URL; <img> elements
+ * carry data-iu = the api url they want, so already rendered images can
+ * be swapped to the blob as soon as the background fetch completes.
+ * Icons are also persisted in IndexedDB ("ti-icons"), so a page reload
+ * does not re-download them; without IndexedDB the code degrades to the
+ * memory-only cache. */
+const iconCache = {};        /* api url -> objectURL */
+const iconQueued = {};       /* api url -> queued or in flight */
+const iconPending = {};      /* api url -> idb lookup in flight */
+let iconQueue = [];          /* pending api urls (FIFO, front = urgent) */
+let iconFetching = 0;        /* active fetches */
+const ICON_PARALLEL = 3;
+let idbDb = null;            /* IndexedDB handle; null = unavailable */
+let idbReady = null;         /* promise resolving when the open attempt ended */
+
+function ensureIdb(){
+  /* pumpIcons() chains onto this, so queued urls never race the open:
+   * they wait for it and then hit the persistent cache (or, when IDB
+   * is unavailable, fall through to the network immediately) */
+  if(!idbReady){
+    idbReady = idbOpen().then(db => { idbDb = db; });
+  }
+  return idbReady;
+}
+
+function idbOpen(){
+  try{
+    if(!window.indexedDB) return Promise.resolve(null);
+    return new Promise(res => {
+      let rq;
+      try{
+        rq = indexedDB.open("ti-icons", 1);
+      }catch(e){ res(null); return; }
+      rq.onupgradeneeded = () => {
+        try{
+          if(!rq.result.objectStoreNames.contains("icons"))
+            rq.result.createObjectStore("icons");
+        }catch(e){ /* keep whatever exists */ }
+      };
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => res(null);
+      rq.onblocked = () => res(null);
+    });
+  }catch(e){ return Promise.resolve(null); }
+}
+function iconIdbGet(url){
+  if(!idbDb) return Promise.resolve(null);
+  return new Promise(res => {
+    try{
+      const tx = idbDb.transaction("icons", "readonly");
+      const rq = tx.objectStore("icons").get(url);
+      rq.onsuccess = () => res(rq.result || null);
+      rq.onerror = () => res(null);
+    }catch(e){ res(null); }
+  });
+}
+function iconDbSave(url, buf){
+  if(!idbDb) return;
+  try{
+    const tx = idbDb.transaction("icons", "readwrite");
+    tx.objectStore("icons").put(buf, url);
+  }catch(e){ /* the cache is best effort */ }
+}
+/* wrap a stored ArrayBuffer into an object URL (mime is not persisted,
+ * trophy icons are always png) */
+function iconBufUrl(buf){
+  try{ return URL.createObjectURL(new Blob([buf], {type: "image/png"})); }
+  catch(e){ return null; }
+}
+/* read a fetched blob as an ArrayBuffer via FileReader: blob.arrayBuffer()
+ * is missing on the older PS5 WebKit */
+function blobToBuf(b){
+  return new Promise(res => {
+    try{
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result);
+      fr.onerror = () => res(null);
+      fr.readAsArrayBuffer(b);
+    }catch(e){ res(null); }
+  });
+}
+
+function fillIconImgs(url, obj){
+  const sel = 'img[data-iu="' + url + '"]';
+  const list = document.querySelectorAll(sel);
+  for(let i = 0; i < list.length; i++) list[i].src = obj;
+}
+function pumpIcons(){
+  while(iconFetching < ICON_PARALLEL && iconQueue.length){
+    const url = iconQueue.shift();
+    iconFetching++;
+    iconPending[url] = true;
+    ensureIdb()               /* never fetch before the open settled */
+      .then(() => iconIdbGet(url))
+      .then(buf => {
+      if(buf){
+        const obj = iconBufUrl(buf);
+        if(obj){
+          iconCache[url] = obj;
+          fillIconImgs(url, obj);
+          return null;      /* served from the persistent cache */
+        }
+      }
+      return fetch(url).then(r => r.ok ? r.blob() : Promise.reject(0))
+        .then(b => blobToBuf(b))
+        .then(buf2 => {
+          if(!buf2) return;
+          iconDbSave(url, buf2);
+          const obj = iconBufUrl(buf2);
+          if(obj){
+            iconCache[url] = obj;
+            fillIconImgs(url, obj);
+          }
+        });
+    })
+    .catch(() => { /* on failure the direct url stays in place */ })
+    .then(() => {
+      iconFetching--;
+      delete iconPending[url];
+      pumpIcons();
+    });
+  }
+}
+/* src for an <img>: the cached blob right away, otherwise the direct url
+ * plus a queued background fetch that swaps the src when it arrives;
+ * front = user-visible request (dialog, rendered cards) jumps the queue */
+function iconUrl(npwr, name, front){
+  const url = "/api/ti/icon?npwr=" + npwr + "&name=" +
+    encodeURIComponent(name);
+  if(iconCache[url]) return iconCache[url];
+  if(!iconQueued[url] && !iconPending[url]){
+    iconQueued[url] = true;
+    if(front) iconQueue.unshift(url); else iconQueue.push(url);
+    pumpIcons();
+  } else if(front){
+    const i = iconQueue.indexOf(url);
+    if(i > 0){ iconQueue.splice(i, 1); iconQueue.unshift(url); }
+  }
+  return url;
+}
+/* start the background fetch of every trophy icon of the open game */
+function prefetchIcons(){
+  if(!currentNpwr) return;
+  for(const id in currentIconMap) iconUrl(currentNpwr, currentIconMap[id]);
+}
+/* open the persistent cache as soon as possible; queued urls chain onto
+ * the open (ensureIdb) instead of racing it */
+ensureIdb();
+function renderTotalProgress(){
+  const rec = games.reduce((s,g) => s + (g.records || 0), 0);
+  const unl = games.reduce((s,g) => s + (g.unlocked || 0), 0);
+  const pct = rec ? Math.round(unl / rec * 100) : 0;
+  $("side-progress").classList.toggle("hidden", !games.length);
+  $("sp-pct").textContent = `${T("unlocked")} ${unl} ${T("of")} ${rec} · ${pct}%`;
+  $("sp-bar").style.width = pct + "%";
+}
+function renderGames(){
+  const box = $("games"); box.innerHTML = "";
+  const term = searchTerm.toLowerCase();
+  const list = games.filter(g => !term ||
+    g.npwr.toLowerCase().includes(term) ||
+    (g.title || "").toLowerCase().includes(term));
+  /* sort: progress (desc) first, then alphabetically */
+  const pctOf = g => g.records ? g.unlocked / g.records : -1;
+  list.sort((a,b) => pctOf(b) - pctOf(a) ||
+    String(a.title || a.npwr).localeCompare(String(b.title || b.npwr)));
+  gamesSorted = list;
+  if(!list.length){
+    box.innerHTML = `<p>${esc(T("noGames"))}</p>`;
+    return;
+  }
+  for(const g of list){
+    const pct = g.records ? Math.round(g.unlocked / g.records * 100) : 0;
+    const row = document.createElement("div");
+    row.className = "game-row";
+    row.dataset.npwr = g.npwr;
+    const fb = esc((g.title || g.npwr).replace(/^(the)\s+/i, "")
+      .slice(0, 2).toUpperCase());
+    const iu = esc(iconUrl(g.npwr, "icon0"));
+    row.innerHTML = `
+      <div class="thumb"><span class="thumb-fb">${fb}</span><img loading="lazy" src="${iu}" data-iu="${iu}" alt="" onerror="this.style.display='none'"></div>
+      <div class="row-main">
+        <div class="row-title">${esc(g.title || g.npwr)}</div>
+        <div class="row-sub"><span>${T("unlocked")} ${g.unlocked} ${T("of")} ${g.records} · ${pct}%</span><div class="row-bar"><div style="width:${pct}%"></div></div></div>
+      </div>`;
+    row.onclick = () => openGame(g.npwr);
+    box.appendChild(row);
+  }
+}
+/* keep the sidebar highlight in sync with the opened game */
+function markSelectedGame(){
+  for(const row of document.querySelectorAll("#games .game-row"))
+    row.classList.toggle("is-selected", row.dataset.npwr === currentNpwr);
+}
+
+/* ============================ game detail ============================ */
+async function openGame(npwr){
+  currentNpwr = npwr;
+  markSelectedGame();
+  showView("game");
+  $("gc-title").textContent = gameTitle(npwr);
+  $("gc-fb").textContent = gameTitle(npwr).replace(/^(the)\s+/i, "")
+    .slice(0, 2).toUpperCase();
+  const gi = $("game-icon");
+  gi.style.display = "";
+  $("trophies").innerHTML = `<p style="color:var(--muted)">${T("loading")}</p>`;
+  try{
+    /* discover available meta languages from the UCP */
+    const files = await api("/api/ti/ucp-files?npwr=" + npwr);
+    metaLangs = files.files.filter(f => /^tropmeta_.+\.json$/.test(f))
+      .map(f => f.replace(/^tropmeta_(.+)\.json$/, "$1")).sort();
+    if(!metaLangs.length) metaLangs = ["en-US"];
+    /* trophy language follows the page (UI) language, no manual picker;
+       when the UI language has no trophy metadata, fall back to English */
+    {
+      const norm = s => String(s || "").toLowerCase();
+      metaLang = metaLangs.find(l => norm(l) === norm(uiLang)) ||
+        metaLangs.find(l => norm(l).split("-")[0] === norm(uiLang).split("-")[0]) ||
+        metaLangs.find(l => norm(l).split("-")[0] === "en") ||
+        metaLangs[0];
+    }
+
+    currentIconMap = {};
+    for(const f of files.files){
+      const m = f.match(/(\d+)\.png$/i);
+      if(m) currentIconMap[+m[1]] = f;
+    }
+    /* start loading all trophy icons in the background right away, so
+     * flipping through the pages never shows images popping in */
+    prefetchIcons();
+    const setIcon = files.files.find(f => /^icon0.*\.png$/i.test(f));
+    if(setIcon){
+      gi.style.display = "";
+      const su = iconUrl(npwr, setIcon);
+      gi.src = su;
+      gi.dataset.iu = su;
+    } else gi.style.display = "none";
+
+    await Promise.all([
+      api("/api/ti/conf?npwr=" + npwr).then(j => currentConf =
+        JSON.parse(j.data)).catch(()=>currentConf = null),
+      api("/api/ti/meta?npwr=" + npwr + "&lang=" + encodeURIComponent(metaLang))
+        .then(j => currentMeta = JSON.parse(j.data)).catch(()=>currentMeta = null),
+      api("/api/ti/game?npwr=" + npwr).then(j => currentData = j)
+    ]);
+    /* sync the sidebar total with the conf (progress file may lag) */
+    const entry = games.find(x => x.npwr === npwr);
+    if(entry && currentConf){
+      const total = confTrophies().length;
+      if(total && total !== entry.records){
+        entry.records = total;
+        entry.hasData = true;
+        renderGames();
+        renderTotalProgress();
+        markSelectedGame();
+      }
+    }
+    renderTrophies();
+  }catch(e){
+    $("trophies").innerHTML = `<p style="color:var(--danger)">${T("error")}: ${esc(e.message)}</p>`;
+  }
+}
+function confTrophies(conf){
+  conf = conf || currentConf;
+  if(!conf) return [];
+  const out = [];
+  const truthy = v => v === true || v === 1 || v === "true" || v === "yes";
+  if(Array.isArray(conf.trophies)){
+    /* v2 (PS5 TROPHY.UCP): trophies[{id:"0000", grade, hidden,
+     * platinumTrophyId, groupId}], groups[{id}] */
+    for(const t of conf.trophies){
+      out.push({ id: +t.id, grade: gradeLetter(t.grade),
+                 hidden: truthy(t.hidden),
+                 plat: t.platinumTrophyId != null ? +t.platinumTrophyId : null,
+                 gid: t.groupId != null ? +t.groupId : null });
+    }
+  } else if(Array.isArray(conf.trophySet)){
+    /* v1 (PS4 / legacy): trophySet[{@id, trophy[{@id, type, hidden}]}] */
+    const single = conf.trophySet.length <= 1;
+    conf.trophySet.forEach(function(s, si){
+      const gid = single ? null :
+        (s && typeof s["@id"] === "number" ? s["@id"] : si);
+      for(const t of (s.trophy || [])){
+        const id = t["@id"] != null ? +t["@id"] : +t.id;
+        out.push({ id: id, grade: gradeLetter(t.type || t.grade),
+                   hidden: truthy(t.hidden), plat: null, gid: gid });
+      }
+    });
+  }
+  return out.sort((a,b) => a.id - b.id);
+}
+/* "P"/"G"/"S"/"B" or v1 words ("platinum","gold",...) -> letter */
+function gradeLetter(v){
+  const s = String(v == null ? "" : v).toLowerCase();
+  const c = s.charAt(0);
+  if(c === "p") return "P";
+  if(c === "g") return "G";
+  if(c === "s") return "S";
+  if(c === "b") return "B";
+  return "B";
+}
+function metaMaps(){
+  const tm = {}, gm = {};
+  let title = null;
+  const md = currentMeta ? currentMeta.metadata : null;
+  if(md){
+    /* v2: metadata.trophyMetadata / groupMetadata / titleMetadata */
+    for(const t of (md.trophyMetadata || [])) tm[+t.id] = t;
+    for(const g of (md.groupMetadata || [])) gm[+g.id] = g;
+    if(md.titleMetadata) title = md.titleMetadata.name;
+  } else if(currentMeta && Array.isArray(currentMeta.trophySet)){
+    /* v1: trophySet[{name?, trophy[{@id, name, detail}]}] */
+    for(const s of currentMeta.trophySet){
+      const gid = s && typeof s["@id"] === "number" ? s["@id"] : 0;
+      if(gid === 0 && s && s.name && title == null) title = s.name;
+      for(const t of (s.trophy || [])){
+        const id = t["@id"] != null ? +t["@id"] : +t.id;
+        if(tm[id] == null) tm[id] = t;
+      }
+    }
+  }
+  return { tm, gm, title };
+}
+/* split trophies into base game + DLC groups (conf order) */
+function groupSplit(trophies){
+  const { gm, title } = metaMaps();
+  let gids;
+  if(currentConf && Array.isArray(currentConf.groups)){
+    gids = currentConf.groups.map(g => +g.id);
+  } else {
+    /* v1 or unknown: derive from trophy gid fields */
+    gids = [];
+    const seen = {};
+    for(const t of trophies){
+      if(t.gid != null && !seen[t.gid]){ seen[t.gid] = 1; gids.push(t.gid); }
+    }
+    gids.sort((a,b) => a - b);
+  }
+  gids = gids.filter(id => trophies.some(t => t.gid === id));
+  const groups = [];
+  const base = trophies.filter(t => t.gid == null);
+  if(gids.length && base.length)
+    groups.push({ name: title || T("baseGame"), list: base });
+  for(const id of gids)
+    groups.push({ name: (gm[id] && gm[id].name) || T("group") + " " + id,
+                  list: trophies.filter(t => t.gid === id) });
+  if(!groups.length) groups.push({ name: title || null, list: trophies });
+  return groups;
+}
+const GRADE_ORDER = ["P","G","S","B"];
+function renderTrophies(){
+  const box = $("trophies"); box.innerHTML = "";
+  const prog = currentData || { list: [] };
+  const byId = {}; for(const r of prog.list) byId[r.id] = r;
+  const term = searchTerm.toLowerCase();
+  const { tm } = metaMaps();
+  /* union: every conf trophy + every record without a conf entry */
+  const trophies = confTrophies();
+  const known = new Set(trophies.map(t => t.id));
+  for(const r of prog.list){
+    if(!known.has(r.id)) trophies.push({id: r.id, grade: "B", gid: null,
+                                         plat: null, hidden: false,
+                                         unknown: true});
+  }
+  trophies.sort((a,b) => a.id - b.id);
+  const gridCls = "tgrid" + (viewLayout === "rows" ? " as-list" : "");
+  const visibleOf = list => {
+    const out = [];
+    for(const t of list){
+      const rec = byId[t.id] || { state: 0 };
+      const unlocked = rec.state !== 0;
+      if(filter === "locked" && unlocked) continue;
+      if(filter === "unlocked" && !unlocked) continue;
+      const m = tm[t.id] || {};
+      const name = m.name || (t.unknown ? T("unknown") + " " + t.id
+                                        : T("type") + " " + t.id);
+      const detail = m.detail || "";
+      const hay = (name + " " + detail).toLowerCase();
+      if(term && !hay.includes(term)) continue;
+      out.push({t, rec, unlocked, name, detail});
+    }
+    return out;
+  };
+  const makeCard = v => {
+    const el = document.createElement("div");
+    el.className = "trophy" + (v.unlocked ? " earned" : " locked");
+    const icon = currentIconMap[v.t.id];
+    const iu = icon ? esc(iconUrl(currentNpwr, icon, true)) : "";
+    /* unlocked without a timestamp: show "no date set", never "locked" */
+    const date = v.unlocked ?
+      (v.rec.ts1 ? (tsToDate(v.rec.ts1) || T("noDate")) : T("noDate")) :
+      T("never");
+    el.innerHTML = `
+      ${icon ? `<img loading="lazy" src="${iu}" data-iu="${iu}" alt="">` : ""}
+      <div class="name">${v.t.hidden ? '<span class="hid-mark" title="hidden">' + iconSvg("eye") + '</span>' : ""}${esc(v.name)}</div>
+      ${v.detail ? `<div class="tdetail">${esc(v.detail)}</div>` : `<div class="tdetail"></div>`}
+      ${tmetaHtml(gradeName(v.t.grade), v.t.grade, date)}`;
+    el.onclick = () => trophyAction(v.t, v.name, v.detail, v.rec, v.unlocked);
+    return el;
+  };
+  let shown = 0;
+  if(viewGrouping === "flat"){
+    const grid = document.createElement("div");
+    grid.className = gridCls;
+    for(const v of visibleOf(trophies)){
+      shown++;
+      grid.appendChild(makeCard(v));
+    }
+    box.appendChild(grid);
+  } else {
+    for(const grp of groupSplit(trophies)){
+      const visible = visibleOf(grp.list);
+      if(!visible.length) continue;
+      const head = document.createElement("button");
+      head.type = "button";
+      head.className = "trophy-group";
+      head.innerHTML = `<span class="tg-title">${esc(grp.name || T("baseGame"))}</span>` +
+        `<span class="tg-count">${visible.length}</span>` +
+        `<span class="tg-chevron">▼</span>`;
+      const body = document.createElement("div");
+      body.className = "group-body";
+      head.onclick = () => {
+        head.classList.toggle("is-collapsed");
+        body.classList.toggle("hidden");
+      };
+      box.appendChild(head);
+      box.appendChild(body);
+      for(const g of GRADE_ORDER){
+        const sub = visible.filter(v => v.t.grade === g);
+        if(!sub.length) continue;
+        const gh = document.createElement("button");
+        gh.type = "button";
+        gh.className = "grade-head " + (GRADE[g] || "g-B");
+        gh.innerHTML = `<span class="gd-dot"></span>${esc(gradeName(g))}` +
+          `<span class="gh-count">· ${sub.length}</span>` +
+          `<span class="tg-chevron">▼</span>`;
+        const grid = document.createElement("div");
+        grid.className = gridCls;
+        gh.onclick = () => {
+          gh.classList.toggle("is-collapsed");
+          grid.classList.toggle("hidden");
+        };
+        body.appendChild(gh);
+        body.appendChild(grid);
+        for(const v of sub){
+          shown++;
+          grid.appendChild(makeCard(v));
+        }
+      }
+    }
+  }
+  if(!shown) box.innerHTML = `<p style="color:var(--muted)">${T("noTrophies")||"—"}</p>`;
+}
+/* add / edit / delete a single PS5 trophy record */
+async function trophyAction(t, name, detail, rec, unlocked){
+  const iconFile = currentIconMap[t.id];
+  const info = { name: name, detail: detail, id: t.id,
+    grade: gradeName(t.grade), gradeKey: t.grade, unlocked: unlocked,
+    icon: iconFile ? iconUrl(currentNpwr, iconFile, true) : null,
+    date: unlocked && rec.ts1 ? (tsToDate(rec.ts1) || null) : null,
+    noDate: !!(unlocked && !rec.ts1),
+    hidden: !!t.hidden,
+    ts: rec.ts1 ? String(rec.ts1) : null };
+  if(!unlocked){
+    const r = await dlg(name, {
+      info: info, date: "", dateLabel: T("ps4SetDate"), ok: T("unlock"),
+      more: T("jsonView"), onMore: () => openTrophyJson(t, name, rec)
+    });
+    if(!r.ok || r.extra) return;
+    const hasInput = !!((r.ts || "").trim() || r.date);
+    const unix = dlgUnix(r);
+    if(hasInput && unix === null){ toast(T("tsInvalid")); return; }
+    try{
+      await api(`/api/ti/unlock?npwr=${currentNpwr}&id=${t.id}` +
+                (unix ? `&ts=${unix}` : ""), {method:"POST"});
+      toast(T("unlockOk"));
+      await openGame(currentNpwr);
+    }catch(e){ errToast(e); }
+    return;
+  }
+  /* unlocked: edit date or delete unlock;
+   * records without a timestamp (ts = 0) get an empty input,
+   * leaving it empty sets the date to now */
+  const hadTs = !!rec.ts1;
+  let iso = "";
+  if(hadTs){
+    const d = new Date(Number((BigInt(rec.ts1) - 62135596800000000n) / 1000n));
+    if(!isNaN(d)) iso = new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+      .toISOString().slice(0,19);   /* with seconds, like the original */
+  }
+  const r = await dlg(name, {
+    info: info, date: iso || true,
+    dateLabel: hadTs ? T("ps4EditDate") : T("ps4SetDate"),
+    ok: T("ps4Update"), extra: T("ps4DeleteUnlock"),
+    more: T("jsonView"), onMore: () => openTrophyJson(t, name, rec)
+  });
+  if(!r.ok) return;
+  try{
+    if(r.extra){
+      await api(`/api/ti/lock?npwr=${currentNpwr}&id=${t.id}`, {method:"POST"});
+      toast(T("lockOk"));
+    }else{
+      const hasInput = !!((r.ts || "").trim() || r.date);
+      const unix = dlgUnix(r);
+      /* a filled but unparsable field is an error in every case */
+      if(hasInput && unix === null){ toast(T("tsInvalid")); return; }
+      /* empty inputs: ts = 0 records get "now", records with a
+       * timestamp keep requiring a real date */
+      if(!hasInput && hadTs){ toast(T("tsInvalid")); return; }
+      const ts = unix !== null ? unix : Math.floor(Date.now() / 1000);
+      await api(`/api/ti/edit?npwr=${currentNpwr}&id=${t.id}&ts=${ts}`,
+                {method:"POST"});
+      toast(T("ps4EditOk"));
+    }
+    await openGame(currentNpwr);
+  }catch(e){ errToast(e); }
+}
+let view = "games";
+function showView(v){
+  view = v;
+  $("view-games").classList.toggle("hidden", v !== "games");
+  $("view-game").classList.toggle("hidden", v !== "game");
+  $("view-ps4").classList.toggle("hidden", v !== "ps4");
+  $("view-profile").classList.toggle("hidden", v !== "profile");
+  $("tab-games").classList.toggle("active", v === "games" || v === "game");
+  $("tab-ps4").classList.toggle("active", v === "ps4");
+  $("tab-profile").classList.toggle("active", v === "profile");
+  searchTerm = "";
+  $("search").value = ""; $("t-search").value = "";
+  setFilter("all");
+  if(v === "games"){
+    /* no back button: return to the open game or the first visible one */
+    const target = (currentNpwr && games.some(g => g.npwr === currentNpwr))
+      ? currentNpwr
+      : (gamesSorted.length ? gamesSorted[0].npwr
+                            : (games.length ? games[0].npwr : null));
+    if(target){ openGame(target); return; }
+    renderGames();
+  }
+  if(v === "ps4"){ ps4Reset(); if(!ps4Scanned){ ps4Scanned = true; ps4Scan(); } }
+  if(v === "profile"){ profileLoad(); }
+}
+
+/* ============================ profile (fake) ============================ */
+/* live view of the in-process fake engine (ti_fake_mono.c).  Slots:
+ * 0 level 1 progress 2 tier 3 platinum 4 gold 5 silver 6 bronze
+ * 7 accountId flag. */
+let profEdit = false;      /* a slider is being dragged              */
+let profTimer = null;      /* 5 s refresh while the view is open     */
+/* v0.4.9: ids of profile inputs holding uncommitted user edits - the
+ * 5 s poll must never overwrite them (it used to erase in-progress
+ * edits and APPLY then re-sent the stale "old" values).  An input that
+ * currently has focus is protected as well. */
+const profDirty = new Set();
+let pTierTouched = 0;      /* Date.now() of the last user tier change */
+function profPut(id, v){
+  const el = $(id);
+  if(!el || document.activeElement === el || profDirty.has(id)) return;
+  el.value = v;
+}
+function profChip(txt, on){
+  return `<span class="chip ${on ? "on" : "off"}">${esc(txt)}</span>`;
+}
+function profStat(lbl, val){
+  return `<span>${esc(lbl)}: <b>${esc(String(val))}</b></span>`;
+}
+/* tier names 1..10 (3 bronze + 3 silver + 3 gold + platinum): the
+ * material word reuses the tier1..tier4 translations, the sub-number is
+ * appended for tiers 1..9; platinum (10) has no number */
+function tierName(t){
+  if(t === 10) return T("tier4");
+  if(t >= 1 && t <= 9){
+    const mat = t <= 3 ? 1 : t <= 6 ? 2 : 3;
+    return T("tier" + mat) + " " + ((t - 1) % 3 + 1);
+  }
+  return "";
+}
+function tierIcon(t){
+  return (t >= 1 && t <= 10) ? "/tier-" + String(t).padStart(2, "0") + ".png" : "";
+}
+/* tier dropdown state: 0 = auto/off (tier derived from the level), 1..10
+ * = enforced; pTierEff = effective tier from the last state (icon hint
+ * while in auto mode).  A native <select> cannot show images inside its
+ * options, so the list is a hand-built popup with one icon per row;
+ * pTierPending keeps the 5 s poll from rewinding the picker while the
+ * POST is in flight. */
+let pTierVal = 0, pTierEff = 0, pTierPending = false, pTierOpen = false,
+    pTierHl = -1;
+function tierDdFill(){
+  const list = $("p-tier-list");
+  list.innerHTML = "";
+  const mk = (v, label, icon) => {
+    const it = document.createElement("div");
+    it.className = "tier-dd-item";
+    it.dataset.v = String(v);
+    if(icon){
+      const im = document.createElement("img");
+      im.src = icon; im.alt = "";
+      it.appendChild(im);
+    }else{
+      const ph = document.createElement("span");
+      ph.className = "ph";          /* keeps the auto row aligned */
+      it.appendChild(ph);
+    }
+    const sp = document.createElement("span");
+    sp.textContent = label;
+    it.appendChild(sp);
+    it.addEventListener("click", () => tierCommit(v));
+    list.appendChild(it);
+  };
+  mk(0, T("profTierAuto"), "");
+  for(let t = 1; t <= 10; t++)
+    mk(t, tierName(t) || String(t), tierIcon(t));
+}
+function tierRender(){
+  const shown = pTierVal || pTierEff;
+  $("p-tier-icon").src = tierIcon(shown);
+  $("p-tier-icon").style.visibility = shown ? "visible" : "hidden";
+  $("p-tier-name").textContent =
+    pTierVal ? tierName(pTierVal) : T("profTierAuto");
+  for(const it of $("p-tier-list").children)
+    it.classList.toggle("sel", Number(it.dataset.v) === pTierVal);
+}
+function tierOpenSet(open){
+  pTierOpen = open;
+  $("p-tier-list").hidden = !open;
+  if(!open) tierHlSet(-1);
+}
+function tierHlSet(i){
+  const kids = [...$("p-tier-list").children];
+  if(i < 0 || i == null){       /* clear (never wraps to the last item) */
+    pTierHl = -1;
+    kids.forEach(k => k.classList.remove("hl"));
+    return;
+  }
+  if(!kids.length) return;
+  pTierHl = i % kids.length;
+  kids.forEach((k, n) => k.classList.toggle("hl", n === pTierHl));
+  kids[pTierHl].scrollIntoView({block: "nearest"});
+}
+function tierCommit(v){
+  tierOpenSet(false);
+  v = Math.max(0, Math.min(10, v | 0));
+  if(v === pTierVal && !pTierPending) return;
+  pTierVal = v;
+  pTierTouched = Date.now();
+  pTierPending = true;
+  tierRender();
+  const paths = v > 0 ? [`/api/ti/trophy/set?slot=2&v=${v}`]
+                      : ["/api/ti/trophy/real?slot=2"];
+  profPostMany(paths).then(
+    () => { pTierPending = false; tierRender(); },
+    () => { pTierPending = false; tierRender(); });
+}
+function profTierName(t){
+  return tierName(t) || "—";
+}
+async function profileLoad(){
+  try{
+    renderProfile(await api("/api/ti/trophy/state"));
+  }catch(e){ errToast(e); }
+  clearTimeout(profTimer);
+  if(view === "profile") profTimer = setTimeout(profileLoad, 5000);
+}
+function renderProfile(j){
+  const live = (j.hosts > 0 || j.hooked > 0);
+  $("prof-status").innerHTML =
+    profChip(T("profEngine") + ": " + (live ? "on" : "off"), live) +
+    profChip(T("profHosts") + ": " + j.hosts, j.hosts > 0) +
+    profChip(T("profHooked") + ": " + j.hooked, j.hooked > 0) +
+    profChip(T("profAuto") + ": " + (j.auto ? "on" : "off"), j.auto) +
+    (j.fwd ? profChip(T("profFwd"), true) : "");
+  const r = j.real, e = j.eff;
+  $("prof-real").innerHTML = r.ok
+    ? profStat(T("profLevel"), r.lvl) +
+      profStat(T("profProg"), r.prog + "%") +
+      profStat(T("profTier"), profTierName(r.tier)) +
+      profStat(T("profPt"), r.pt) + profStat(T("profGd"), r.gd) +
+      profStat(T("profSv"), r.sv) + profStat(T("profBr"), r.br)
+    : `<span style="color:var(--muted)">—</span>`;
+  $("prof-eff").innerHTML =
+    profStat(T("profLevel"), e.lvl) +
+    profStat(T("profProg"), e.prog + "%") +
+    profStat(T("profTier"), profTierName(e.tier));
+  if(!profEdit){
+    /* v0.4.9: profPut skips focused/dirty inputs (see profDirty) */
+    profPut("p-lvl", e.lvl);   profPut("p-lvl-n", e.lvl);
+    profPut("p-prog", e.prog); profPut("p-prog-n", e.prog);
+    /* counts card: prefill the four inputs with the EFFECTIVE values -
+     * the fake slot while it is on, the real counter otherwise.  The
+     * real level trio stays 0 forever on an offline console (no PSN),
+     * but the counters are genuine local data and must show. */
+    if(r.ok){
+      const cntMap = [["p-pt", 3, "pt"], ["p-gd", 4, "gd"],
+                      ["p-sv", 5, "sv"], ["p-br", 6, "br"]];
+      for(const [id, si, rk] of cntMap){
+        const s = (j.slots || []).find(x => x.i === si);
+        profPut(id, (s && s.on) ? (s.val | 0) : (r[rk] | 0));
+      }
+    }
+    const tslot = (j.slots || []).find(s => s.i === 2);
+    /* skip while a wheel/key tier change is still settling - an older
+       state response must not rewind the wheel mid-spin; v0.7: also
+       skip while the wheel holds an uncommitted edit (Apply pending) */
+    if(Date.now() - pTierTouched > 1500 && !pTierPending)
+      pTierVal = (tslot && tslot.on) ? Math.max(0, Math.min(10, tslot.val | 0)) : 0;
+  }
+  pTierEff = e.tier || 0;
+  $("p-auto").checked = !!j.auto;
+  tierRender();
+}
+async function profPostMany(paths){
+  try{
+    for(const p of paths) await api(p, {method:"POST"});
+    await profileLoad();
+    toast(T("profSetOk"));
+  }catch(e){ errToast(e); }
+}
+function profSet(slot, val){
+  profPostMany([`/api/ti/trophy/set?slot=${slot}&v=${val}`]);
+}
+function profRealSlot(slot){
+  profPostMany([`/api/ti/trophy/real?slot=${slot}`]);
+}
+function profClamp(el, lo, hi){
+  const v = Math.max(lo, Math.min(hi, Math.round(Number(el.value) || 0)));
+  el.value = v;
+  return v;
+}
+
+/* ============================ dialog ============================ */
+/* Generic dialog (Game Compressor modal style; close button top-right).
+ * opts:
+ *   info     - trophy info block {name, detail, id, grade, gradeKey,
+ *              unlocked, date, hidden, icon} (rich header with icon)
+ *   text     - body text (used when no info block)
+ *   date     - show datetime input; value "iso" or "" (empty = now)
+ *   dateLabel- label for the datetime input
+ *   select   - show select with [{v,label}] options
+ *   selectLabel
+ *   check    - show checkbox; value = initial checked state
+ *   checkLabel
+ *   ok       - OK button text (default T("yes"))
+ *   extra    - show extra (danger) button with this text
+ * Resolves {ok, extra, date, value, checked} or {ok:false} on cancel. */
+let dlgOpts = null, dlgResolve = null;
+function dlgIsOpen(){ return !$("dlg-backdrop").classList.contains("hidden"); }
+function closeDlg(result){
+  if(!dlgIsOpen()) return;
+  $("dlg-backdrop").classList.add("hidden");
+  const r = dlgResolve; dlgResolve = null; dlgOpts = null;
+  if(r) r(result || {ok:false});
+}
+function dlg(title, opts = {}){
+  return new Promise(res => {
+    closeDlg();                     /* a pending dialog is replaced */
+    $("dlg-title").textContent = title;
+    const infoEl = $("dlg-info");
+    if(opts.info){
+      const i = opts.info;
+      infoEl.classList.remove("hidden");
+      const dateChip = i.unlocked ?
+        (i.date ? esc(T("unlockedAt")) + ": " + esc(i.date)
+                : esc(T("unlockedAt")) +
+                  (i.noDate ? " · " + esc(T("noDate")) : ""))
+        : esc(T("never"));
+      infoEl.innerHTML =
+        `<div class="ti-cover">` +
+        (i.icon ? `<img class="ti-icon" loading="lazy" src="${esc(i.icon)}" data-iu="${esc(i.icon)}" alt="">`
+                : `<span class="ti-icon-fb">${i.hidden ? iconSvg("eye") : iconSvg("trophy")}</span>`) +
+        `</div>` +
+        `<div class="ti-name">${i.hidden ? '<span class="hid-mark">' + iconSvg("eye") + '</span>' : ""}${esc(i.name)}</div>` +
+        (i.detail ? `<div class="ti-detail">${esc(i.detail)}</div>` : "") +
+        /* same meta row as the tile: grade badge + date (tmetaHtml) */
+        tmetaHtml(i.grade, i.gradeKey,
+                  i.unlocked ? (i.date || T("noDate")) : T("never")) +
+        `<div class="ti-id">ID ${i.id}${i.ts ? " &#183; TS " + esc(i.ts) : ""}</div>`;
+    } else {
+      infoEl.classList.add("hidden");
+      infoEl.innerHTML = "";
+    }
+    const txt = opts.info ? "" : (opts.text || "");
+    $("dlg-text").textContent = txt;
+    $("dlg-text").classList.toggle("hidden", !txt);
+    const inRow = $("dlg-input-row"), selRow = $("dlg-select-row"),
+          chkRow = $("dlg-chk-row"), extra = $("dlg-extra");
+    inRow.classList.toggle("hidden", !opts.date);
+    if(opts.date){
+      $("dlg-input-label").textContent = opts.dateLabel || "";
+      $("dlg-input").value = opts.date === true ? "" : opts.date;
+      /* unix timestamp field as an alternative to the picker */
+      $("dlg-ts-row").classList.toggle("hidden", !opts.date);
+      $("dlg-ts-label").textContent = T("tsField");
+      $("dlg-ts").value = "";
+      dlgSyncDate("date");   /* keep both fields in sync from the start */
+    } else if(opts.input){
+      /* v0.7: generic single-line text input (reuses the ts field);
+       * used by the memory dump dialog for the hex address */
+      $("dlg-ts-row").classList.remove("hidden");
+      $("dlg-ts-label").textContent = opts.inputLabel || "";
+      $("dlg-ts").value = opts.input === true ? "" : String(opts.input);
+    } else {
+      $("dlg-ts-row").classList.add("hidden");
+    }
+    selRow.classList.toggle("hidden", !opts.select);
+    if(opts.select){
+      $("dlg-select-label").textContent = opts.selectLabel || "";
+      $("dlg-select").innerHTML = opts.select.map(o =>
+        `<option value="${esc(o.v)}">${esc(o.label)}</option>`).join("");
+    }
+    chkRow.classList.toggle("hidden", !opts.check);
+    if(opts.check){
+      $("dlg-chk-label").textContent = opts.checkLabel || "";
+      $("dlg-chk").checked = opts.check !== true ? !!opts.check : true;
+    }
+    extra.classList.toggle("hidden", !opts.extra);
+    extra.textContent = opts.extra || "";
+    /* optional third action (e.g. "View JSON") — does NOT close the dialog */
+    /* JSON opens via the icon in the body corner (does NOT close the dialog) */
+    $("dlg-json").classList.toggle("hidden", !opts.more);
+    /* trophy dialogs carry the rich info block: the X button replaces Cancel */
+    $("dlg-cancel").classList.toggle("hidden", !!opts.info);
+    $("dlg-ok").textContent = opts.ok || T("yes");
+    dlgOpts = opts;
+    dlgResolve = res;
+    $("dlg-backdrop").classList.remove("hidden");
+  });
+}
+$("dlg-ok").onclick = () => closeDlg({
+  ok: true, extra: false,
+  date: dlgOpts && dlgOpts.date ? $("dlg-input").value : null,
+  ts: dlgOpts && (dlgOpts.date || dlgOpts.input) ? $("dlg-ts").value : null,
+  value: dlgOpts && dlgOpts.select ? $("dlg-select").value : null,
+  checked: dlgOpts && dlgOpts.check ? $("dlg-chk").checked : null
+});
+$("dlg-extra").onclick = () => closeDlg({ok:true, extra:true});
+$("dlg-json").innerHTML = iconSvg("code");
+$("dlg-json").onclick = () => { if(dlgOpts && dlgOpts.onMore) dlgOpts.onMore(); };
+$("dlg-cancel").onclick = () => closeDlg({ok:false});
+$("dlg-close").onclick = () => closeDlg({ok:false});
+$("dlg-backdrop").addEventListener("click", e => {
+  if(e.target === $("dlg-backdrop")) closeDlg({ok:false});
+});
+function confirmDlg(title, text){
+  return dlg(title, {text}).then(r => r.ok);
+}
+/* datetime-local value -> unix seconds (or null when empty/invalid);
+ * a plain number is accepted as a raw unix timestamp (seconds) */
+function dvalToUnix(v){
+  if(!v) return null;
+  const s = String(v).trim();
+  if(!s) return null;
+  if(/^\d+$/.test(s)) return +s > 0 ? +s : null;
+  const t = new Date(s).getTime();
+  return isNaN(t) ? null : Math.floor(t / 1000);
+}
+/* resolve the dialog date inputs: the timestamp field wins over the
+ * picker; null = nothing entered / unparsable */
+function dlgUnix(r){
+  const s = String(r.ts || "").trim();
+  if(s) return /^\d+$/.test(s) && +s > 0 ? +s : null;
+  return dvalToUnix(r.date);
+}
+/* date <-> unix timestamp sync inside the dialog: editing one field
+ * updates the other; emptying the picker clears the timestamp, while
+ * an emptied timestamp field just falls back to the picker value */
+function dlgSyncDate(source){
+  if(source === "date"){
+    const unix = dvalToUnix($("dlg-input").value);
+    $("dlg-ts").value = unix !== null ? String(unix) : "";
+  } else {
+    const s = String($("dlg-ts").value).trim();
+    if(/^\d+$/.test(s) && +s > 0){
+      const d = new Date(+s * 1000);
+      if(!isNaN(d)){
+        $("dlg-input").value =
+          new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+            .toISOString().slice(0, 19);
+      }
+    }
+  }
+}
+$("dlg-input").addEventListener("input", () => {
+  if(dlgOpts && dlgOpts.date) dlgSyncDate("date");
+});
+$("dlg-ts").addEventListener("input", () => {
+  if(dlgOpts && dlgOpts.date) dlgSyncDate("ts");
+});
+
+/* ============================ NPWR card ============================ */
+function npwrIsOpen(){ return !$("npwr-modal").classList.contains("hidden"); }
+function closeNpwr(){ $("npwr-modal").classList.add("hidden"); }
+function openNpwrCard(){
+  const g = games.find(x => x.npwr === currentNpwr);
+  if(!g) return;
+  $("npwr-title").textContent = g.title || g.npwr;
+  /* description: NPWR id, set version, per-grade breakdown, groups */
+  const trophies = confTrophies();
+  const counts = {P:0, G:0, S:0, B:0};
+  for(const t of trophies){
+    if(counts[t.grade] != null) counts[t.grade]++;
+  }
+  /* per-grade breakdown as colored badges */
+  const parts = ["P","G","S","B"].filter(k => counts[k])
+    .map(k => `<span class="grade g-${k}">${counts[k]}× ${esc(gradeName(k))}</span>`);
+  let html = `<div class="npwr-id">NPWR: ${esc(g.npwr)}</div>`;
+  if(currentConf && currentConf.trophySetVersion != null)
+    html += `<div>${esc(T("setVersion"))}: ${esc(String(currentConf.trophySetVersion))}</div>`;
+  if(trophies.length)
+    html += `<div>${esc(T("trophiesLabel"))}: ${trophies.length}` +
+      (parts.length ? ` — ${parts.join(" · ")}` : "") + `</div>`;
+  let groups = 0;
+  if(currentConf && Array.isArray(currentConf.groups)) groups = currentConf.groups.length;
+  else if(currentConf && Array.isArray(currentConf.trophySet))
+    groups = currentConf.trophySet.length > 1 ? currentConf.trophySet.length : 0;
+  if(groups > 1)
+    html += `<div>${esc(T("trophyGroups"))}: ${groups}</div>`;
+  $("npwr-desc").innerHTML = html;
+  const img = $("npwr-icon");
+  img.style.visibility = "visible";
+  const iu = iconUrl(g.npwr, "icon0");
+  img.src = iu;
+  img.dataset.iu = iu;
+  const pct = g.records ? Math.round(g.unlocked / g.records * 100) : 0;
+  $("npwr-progress").textContent =
+    `${T("unlocked")} ${g.unlocked} ${T("of")} ${g.records} · ${pct}%`;
+  $("npwr-bar").style.width = pct + "%";
+  $("npwr-modal").classList.remove("hidden");
+}
+$("npwr-close").onclick = closeNpwr;
+$("npwr-modal").addEventListener("click", e => {
+  if(e.target === $("npwr-modal")) closeNpwr();
+});
+
+/* ============================ JSON viewer ============================ */
+function jsonIsOpen(){ return !$("json-modal").classList.contains("hidden"); }
+function closeJson(){ $("json-modal").classList.add("hidden"); }
+function showJson(title, payload){
+  let text;
+  if(typeof payload === "string"){
+    text = payload;              /* raw pre-formatted text (e.g. dumps) */
+  } else try{ text = JSON.stringify(payload, null, 2); }
+  catch(e){ text = String(e && e.message || e); }
+  $("json-title").textContent = title;
+  $("json-pre").textContent = text;
+  $("json-modal").classList.remove("hidden");
+}
+$("btn-json").onclick = () => {
+  if(!currentNpwr) return;
+  showJson(gameTitle(currentNpwr) + " · JSON", {
+    npwr: currentNpwr,
+    title: gameTitle(currentNpwr),
+    conf: currentConf,
+    meta: currentMeta,
+    records: currentData
+  });
+};
+/* JSON of a single trophy: the raw meta entry from tropmeta_<lang>.json
+ * (inside TROPHY.UCP) plus the raw record from the TRPTITLE.DAT save */
+function openTrophyJson(t, name, rec){
+  const { tm } = metaMaps();
+  showJson(name + " · JSON", {
+    npwr: currentNpwr,
+    trophy: { id: t.id, grade: t.grade, hidden: !!t.hidden,
+              groupId: t.gid == null ? null : t.gid },
+    meta: tm[t.id] != null ? tm[t.id] : null,
+    record: rec || null
+  });
+}
+$("json-close").onclick = closeJson;
+$("json-modal").addEventListener("click", e => {
+  if(e.target === $("json-modal")) closeJson();
+});
+/* export the displayed JSON as a file download */
+$("btn-json-export").onclick = () => {
+  const text = $("json-pre").textContent;
+  const base = (gameTitle(currentNpwr) || currentNpwr || "trophies")
+    .replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "_");
+  const name = base + "_" + currentNpwr + ".json";
+  try{
+    const blob = new Blob([text], {type:"application/json"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 2000);
+  }catch(e){
+    /* old WebKit fallback: data URI */
+    const a = document.createElement("a");
+    a.href = "data:application/json;charset=utf-8," + encodeURIComponent(text);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+};
+/* import a JSON file back into the viewer (pretty-printed) */
+$("btn-json-import").onclick = () => { $("json-file").click(); };
+$("json-file").onchange = () => {
+  const f = $("json-file").files && $("json-file").files[0];
+  $("json-file").value = "";
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try{
+      const pretty = JSON.stringify(
+        JSON.parse(String(reader.result || "")), null, 2);
+      $("json-pre").textContent = pretty;
+      toast(T("jsonImported"));
+    }catch(e){ toast(T("jsonInvalid")); }
+  };
+  reader.onerror = () => toast(T("jsonInvalid"));
+  reader.readAsText(f);
+};
+$("btn-json-copy").onclick = async () => {
+  const text = $("json-pre").textContent;
+  try{
+    if(!(navigator.clipboard && navigator.clipboard.writeText))
+      throw new Error("no clipboard api");
+    await navigator.clipboard.writeText(text);
+    toast(T("copied"));
+  }catch(e){
+    /* old WebKit fallback */
+    try{
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      toast(T("copied"));
+    }catch(e2){ errToast(e2); }
+  }
+};
+
+/* ============================ PS4 export ============================ */
+function ps4Reset(){
+  $("ps4-list").classList.remove("hidden");
+  $("ps4-detail").classList.add("hidden");
+  ps4Current = null;
+}
+async function ps4Scan(){
+  const path = $("ps4-path").value.trim();
+  $("ps4-sets").innerHTML = `<p style="color:var(--muted)">${T("loading")}</p>`;
+  $("ps4-no-sets").classList.add("hidden");
+  try{
+    const q = path ? "?path=" + encodeURIComponent(path) : "";
+    const j = await api("/api/ti/ps4/scan" + q);
+    ps4Sets = j.sets || [];
+  }catch(e){
+    $("ps4-sets").innerHTML = `<p style="color:var(--danger)">${T("error")}: ${esc(e.message)}</p>`;
+    return;
+  }
+  renderPs4Sets();
+}
+function renderPs4Sets(){
+  const box = $("ps4-sets"); box.innerHTML = "";
+  $("ps4-no-sets").classList.toggle("hidden", ps4Sets.length > 0);
+  for(const s of ps4Sets){
+    const pct = s.records ? Math.round(s.unlocked / s.records * 100) : 0;
+    const card = document.createElement("div");
+    card.className = "card";
+    card.innerHTML = `
+      <h3>${esc(s.npwr || "?")}</h3>
+      <div class="npwr">${esc(s.uid || "")} · ${T("unlocked")} ${s.unlocked} ${T("of")} ${s.records} · ${pct}%</div>
+      <div class="bar"><div style="width:${pct}%"></div></div>`;
+    card.onclick = () => openPs4Set(s);
+    box.appendChild(card);
+  }
+}
+async function openPs4Set(set){
+  ps4Current = set;
+  $("ps4-list").classList.add("hidden");
+  $("ps4-detail").classList.remove("hidden");
+  $("ps4-name").textContent = set.npwr || set.dir;
+  $("ps4-trophies").innerHTML = `<p style="color:var(--muted)">${T("loading")}</p>`;
+  ps4Current.conf = null;
+  ps4Current.meta = null;
+  try{
+    const j = await api("/api/ti/ps4/game?path=" + encodeURIComponent(set.dir));
+    ps4Current.full = j;
+    /* names: reuse the PS5 conf store when the NPWR is known (v2 conf
+     * for a v1 set of the same trophy list, e.g. cross-gen releases) */
+    if(set.npwr){
+      const tryMeta = await api("/api/ti/meta?npwr=" + set.npwr +
+          "&lang=" + encodeURIComponent(metaLang || uiLang))
+        .then(x => JSON.parse(x.data)).catch(() => null);
+      if(tryMeta) ps4Current.meta = tryMeta;
+      const tryConf = await api("/api/ti/conf?npwr=" + set.npwr)
+        .then(x => JSON.parse(x.data)).catch(() => null);
+      if(tryConf) ps4Current.conf = tryConf;
+    }
+    renderPs4Trophies(j);
+  }catch(e){
+    $("ps4-trophies").innerHTML = `<p style="color:var(--danger)">${T("error")}: ${esc(e.message)}</p>`;
+  }
+}
+function renderPs4Trophies(data){
+  const box = $("ps4-trophies"); box.innerHTML = "";
+  const unl = data.list.filter(r => r.state !== 0).length;
+  const total = data.list.length;
+  const pct = total ? Math.round(unl / total * 100) : 0;
+  $("ps4-name").textContent = (data.npwr || "?") + " · " + (data.uid || "");
+  $("ps4-progress").textContent = `${T("unlocked")} ${unl} ${T("of")} ${total} · ${pct}%`;
+  $("ps4-bar").style.width = pct + "%";
+  /* trophy names/grades when a conf for this NPWR exists */
+  const tm = {};
+  const meta = ps4Current && ps4Current.meta;
+  if(meta && meta.metadata)
+    for(const t of (meta.metadata.trophyMetadata || [])) tm[+t.id] = t;
+  const ct = {};
+  const conf = ps4Current && ps4Current.conf;
+  if(conf && Array.isArray(conf.trophies))
+    for(const t of conf.trophies) ct[+t.id] = t;
+  const card = r => {
+    const unlocked = r.state !== 0;
+    const el = document.createElement("div");
+    el.className = "trophy" + (unlocked ? " earned" : " locked");
+    const date = unlocked ?
+      (r.ts1 ? (tsToDate(r.ts1) || T("noDate")) : T("noDate")) : T("never");
+    el.innerHTML = `
+      <div class="name">${esc(r._name || T("unknown") + " " + r.id)}</div>
+      ${r._detail ? `<div class="tdetail">${esc(r._detail)}</div>` : `<div class="tdetail"></div>`}
+      ${r._grade ? tmetaHtml(gradeName(r._grade), r._grade, date)
+                 : tmetaHtml(unlocked ? "✓" : "—", null, date)}`;
+    return el;
+  };
+  const rows = data.list.map(r => {
+    const c = ct[r.id] || null;
+    const m = tm[r.id] || {};
+    return Object.assign({}, r, {
+      _grade: c ? gradeLetter(c.grade || c.type) : null,
+      _name: m.name || null,
+      _detail: m.detail || null,
+      _known: !!c
+    });
+  });
+  if(rows.some(x => x._known)){
+    const rest = [];
+    for(const g of GRADE_ORDER){
+      const sub = rows.filter(x => x._known && x._grade === g);
+      if(!sub.length) continue;
+      const gh = document.createElement("div");
+      gh.className = "grade-head " + (GRADE[g] || "g-B");
+      gh.innerHTML = `<span class="gd-dot"></span>${esc(gradeName(g))}` +
+        `<span class="gh-count">· ${sub.length}</span>`;
+      box.appendChild(gh);
+      const grid = document.createElement("div");
+      grid.className = "tgrid";
+      for(const x of sub) grid.appendChild(card(x));
+      box.appendChild(grid);
+    }
+    for(const x of rows) if(!x._known) rest.push(x);
+    if(rest.length){
+      const grid = document.createElement("div");
+      grid.className = "tgrid";
+      for(const x of rest) grid.appendChild(card(x));
+      box.appendChild(grid);
+    }
+  } else {
+    const grid = document.createElement("div");
+    grid.className = "tgrid";
+    for(const x of rows) grid.appendChild(card(x));
+    box.appendChild(grid);
+  }
+}
+async function ps4ImportFlow(){
+  if(!ps4Current || !ps4Current.full) return;
+  try{ if(!games.length) await loadGames(); }catch(e){}
+  const options = games.map(g =>
+    ({v: g.npwr, label: `${g.title || g.npwr} (${g.unlocked}/${g.records})`}));
+  if(!options.length){ toast(T("noGames")); return; }
+  const r = await dlg(T("ps4ImportTitle"), {
+    text: T("ps4ImportText"), select: options, selectLabel: T("ps4SelectGame"),
+    check: true, checkLabel: T("ps4KeepTs"), ok: T("ps4Import")
+  });
+  if(!r.ok || !r.value) return;
+  try{
+    const j = await api(`/api/ti/ps4/import?path=${encodeURIComponent(ps4Current.dir)}` +
+      `&npwr=${r.value}&keepTs=${r.checked ? 1 : 0}`, {method:"POST"});
+    toast(T("ps4ImportOk").replace("{a}", j.added)
+      .replace("{k}", j.already).replace("{m}", j.missing));
+    toast2(T("ps4AutoBackup"));
+  }catch(e){ errToast(e); }
+}
+/* second delayed toast (backup hint) */
+function toast2(msg){
+  setTimeout(() => toast(msg), 2700);
+}
+
+/* ============================ events ============================ */
+$("btn-refresh").onclick = () => loadGames();
+$("tab-games").onclick = () => showView("games");
+$("tab-ps4").onclick = () => showView("ps4");
+$("tab-profile").onclick = () => showView("profile");
+$("btn-ps4-scan").onclick = () => ps4Scan();
+/* ---- profile (fake engine) controls ---- */
+/* v0.7: edits stay LOCAL until their Apply button - no per-change POSTs
+ * (the user asked for explicit Apply semantics).  profDirty keeps the
+ * 5 s poll from overwriting uncommitted edits; pTierPending does the
+ * same for the tier wheel. */
+$("p-lvl").oninput = () => {
+  profEdit = true;
+  profDirty.add("p-lvl");
+  $("p-lvl-n").value = $("p-lvl").value;
+};
+$("p-lvl").onchange = () => {
+  profEdit = false;   /* still dirty - the value is not committed yet */
+};
+$("p-lvl-n").oninput = () => profDirty.add("p-lvl-n");
+$("p-lvl-n").onchange = () => {
+  $("p-lvl").value = $("p-lvl-n").value;
+};
+$("p-prog").oninput = () => {
+  profEdit = true;
+  profDirty.add("p-prog");
+  $("p-prog-n").value = $("p-prog").value;
+};
+$("p-prog").onchange = () => {
+  profEdit = false;
+};
+$("p-prog-n").oninput = () => profDirty.add("p-prog-n");
+$("p-prog-n").onchange = () => {
+  $("p-prog").value = $("p-prog-n").value;
+};
+/* tier select: one change = one commit (0 -> /real slot 2 = auto from
+ * level, 1..10 -> /set slot 2 = enforce).  pTierPending is cleared when
+ * the follow-up state load lands, so the poll never rewinds mid-POST. */
+$("p-tier-btn").addEventListener("click", ev => {
+  ev.stopPropagation();          /* not the outside-click closer below */
+  tierOpenSet(!pTierOpen);
+});
+$("p-tier-dd").addEventListener("keydown", ev => {
+  const kids = $("p-tier-list").children;
+  if(ev.key === "Escape"){ tierOpenSet(false); return; }
+  if(ev.key === "Enter" || ev.key === " "){
+    ev.preventDefault();
+    if(pTierOpen && pTierHl >= 0 && kids[pTierHl])
+      tierCommit(Number(kids[pTierHl].dataset.v));
+    else
+      tierOpenSet(!pTierOpen);
+    return;
+  }
+  if(!pTierOpen) return;
+  if(ev.key === "ArrowDown"){
+    ev.preventDefault();
+    tierHlSet(pTierHl < 0 ? 0 : pTierHl + 1);
+  }else if(ev.key === "ArrowUp"){
+    ev.preventDefault();
+    tierHlSet(pTierHl < 0 ? kids.length - 1 : pTierHl - 1);
+  }
+});
+document.addEventListener("click", ev => {
+  if(pTierOpen && !ev.target.closest("#p-tier-dd")) tierOpenSet(false);
+});
+$("btn-prof-lvl").onclick = () => {
+  /* APPLY commits the typed level/progress - poll refresh resumes.
+   * 1.0.4: an empty level is "no fake level" (PSN levels start at 1) -
+   * revert the slot to the real value instead of enabling a level-0
+   * fake (that crooked state once landed in config.json as
+   * {on:true,val:0} and the engine now force-disables it at load). */
+  ["p-lvl", "p-lvl-n", "p-prog", "p-prog-n"].forEach(id => profDirty.delete(id));
+  const lvlEmpty = String($("p-lvl-n").value).trim() === "";
+  const lvl = lvlEmpty ? 0 : profClamp($("p-lvl-n"), 1, 999);
+  const prog = profClamp($("p-prog-n"), 0, 100);
+  profPostMany([lvl >= 1 ? `/api/ti/trophy/set?slot=0&v=${lvl}`
+                         : "/api/ti/trophy/real?slot=0",
+                `/api/ti/trophy/set?slot=1&v=${prog}`]);
+};
+$("btn-prof-lvl-off").onclick = () => {
+  ["p-lvl", "p-lvl-n", "p-prog", "p-prog-n"].forEach(id => profDirty.delete(id));
+  profPostMany([
+    "/api/ti/trophy/real?slot=0", "/api/ti/trophy/real?slot=1"]);
+};
+$("btn-prof-tier-off").onclick = () => {
+  pTierPending = false;
+  pTierVal = 0;
+  pTierTouched = Date.now();
+  tierRender();
+  profRealSlot(2);
+};
+/* tier is decoupled from the auto flag: the engine keeps recomputing
+ * level/progress from the counts while an explicit slot-2 value (the
+ * select, 1..10) wins over the derived tier; 0 = tier follows level */
+$("btn-prof-counts").onclick = () => {
+  const pt = profClamp($("p-pt"), 0, 9999);
+  const gd = profClamp($("p-gd"), 0, 9999);
+  const sv = profClamp($("p-sv"), 0, 9999);
+  const br = profClamp($("p-br"), 0, 9999);
+  profPostMany([`/api/ti/trophy/calc?pt=${pt}&gd=${gd}&sv=${sv}&br=${br}`]);
+};
+$("btn-prof-counts-off").onclick = () => profPostMany([
+  "/api/ti/trophy/real?slot=3", "/api/ti/trophy/real?slot=4",
+  "/api/ti/trophy/real?slot=5", "/api/ti/trophy/real?slot=6"]);
+$("btn-prof-pts").onclick = () => {
+  const pts = profClamp($("p-pts"), 0, 100000000);
+  profPostMany([`/api/ti/trophy/calc?pts=${pts}`]);
+};
+$("p-auto").onchange = () =>
+  profPostMany([`/api/ti/trophy/auto?on=${$("p-auto").checked ? 1 : 0}`]);
+$("btn-prof-off").onclick = async () => {
+  const r = await dlg(T("profOff"), {text: T("profOff"), ok: T("yes")});
+  if(!r.ok) return;
+  profPostMany(["/api/ti/trophy/restore"]);
+};
+$("btn-ps4-back").onclick = () => ps4Reset();
+$("btn-ps4-import").onclick = () => ps4ImportFlow();
+$("search").oninput = e => { searchTerm = e.target.value; renderGames(); };
+$("game-icon-btn").onclick = openNpwrCard;
+$("t-search").oninput = e => { searchTerm = e.target.value; renderTrophies(); };
+function setFilter(f){
+  filter = f;
+  $("btn-filter-all").classList.toggle("active", f === "all");
+  $("btn-filter-locked").classList.toggle("active", f === "locked");
+  $("btn-filter-unlocked").classList.toggle("active", f === "unlocked");
+  renderTrophies();
+}
+$("btn-filter-all").onclick = () => setFilter("all");
+$("btn-filter-locked").onclick = () => setFilter("locked");
+$("btn-filter-unlocked").onclick = () => setFilter("unlocked");
+$("btn-unlock-all").onclick = async () => {
+  if(await confirmDlg(T("unlockAll"), T("confirmUnlockAll"))){
+    try{
+      await api(`/api/ti/unlock?npwr=${currentNpwr}&id=all`, {method:"POST"});
+      toast(T("unlockAllOk"));
+      await openGame(currentNpwr);
+    }catch(e){ errToast(e); }
+  }
+};
+$("btn-lock-all").onclick = async () => {
+  if(await confirmDlg(T("lockAll"), T("confirmLockAll"))){
+    try{
+      await api(`/api/ti/lock?npwr=${currentNpwr}&id=all`, {method:"POST"});
+      toast(T("lockAllOk"));
+      await openGame(currentNpwr);
+    }catch(e){ errToast(e); }
+  }
+};
+$("btn-backup").onclick = async () => {
+  try{
+    await api(`/api/ti/backup?npwr=${currentNpwr}`, {method:"POST"});
+    toast(T("backupOk"));
+  }catch(e){ toast(T("error") + ": " + e.message); }
+};
+$("btn-restore").onclick = async () => {
+  try{
+    await api(`/api/ti/restore?npwr=${currentNpwr}`, {method:"POST"});
+    toast(T("restoreOk"));
+    await openGame(currentNpwr);
+  }catch(e){ errToast(e); }
+};
+
+/* ============================ init ============================ */
+function setUiLang(lang){
+  uiLang = lang;
+  setCookie("ti-ui-lang", lang, 365);
+  applyI18n();
+  /* re-render every dynamic text: game rows and the total progress line
+   * keep the old language otherwise ("Получены..." after switching) */
+  renderGames();
+  renderTotalProgress();
+  if(npwrIsOpen()) openNpwrCard();
+  /* trophy meta follows the page language: force re-pick and re-fetch */
+  metaLang = null;
+  if(currentNpwr){ openGame(currentNpwr); }
+  if(!$("view-ps4").classList.contains("hidden")){
+    renderPs4Sets();
+    if(ps4Current && ps4Current.full){
+      api("/api/ti/meta?npwr=" + ps4Current.npwr +
+          "&lang=" + encodeURIComponent(uiLang))
+        .then(x => {
+          ps4Current.meta = JSON.parse(x.data);
+          renderPs4Trophies(ps4Current.full);
+        }).catch(() => {});
+    }
+  }
+}
+/* ---------- language menu (Game Compressor style) ---------- */
+function langMenuIsOpen(){
+  return !$("lang-menu-layer").classList.contains("hidden");
+}
+function closeLangMenu(){
+  $("lang-menu-layer").classList.add("hidden");
+  $("btn-lang").setAttribute("aria-expanded", "false");
+}
+function renderLangMenu(){
+  const menu = $("lang-menu");
+  menu.innerHTML = LANGS.map(l =>
+    '<button class="language-option" type="button" role="menuitemradio"' +
+    ` data-lang="${l}" aria-checked="${l === uiLang ? "true" : "false"}">` +
+    '<span class="language-option-leading">' +
+    `<span class="language-flag">${flagSvg(l)}</span>` +
+    /* a merged language block can be partial (no ui name) - never show
+       "undefined", fall back to the language key itself */
+    `<span class="language-option-name" dir="auto">${(I18N[l] && I18N[l].ui) || l}</span>` +
+    '</span>' +
+    `<span class="language-check">${CHECK_SVG}</span></button>`).join("");
+  menu.querySelectorAll("[data-lang]").forEach(btn => {
+    btn.onclick = () => { closeLangMenu(); setUiLang(btn.dataset.lang); };
+  });
+}
+function openLangMenu(){
+  const layer = $("lang-menu-layer");
+  layer.classList.remove("hidden");
+  $("btn-lang").setAttribute("aria-expanded", "true");
+  renderLangMenu();
+  const menu = $("lang-menu");
+  const tr = $("btn-lang").getBoundingClientRect();
+  const mr = menu.getBoundingClientRect();
+  const margin = 12, gap = 8;
+  let left = Math.max(margin, Math.min(tr.right - mr.width,
+    window.innerWidth - mr.width - margin));
+  let top = tr.bottom + gap;
+  if(top + mr.height > window.innerHeight - margin){
+    top = Math.max(margin, tr.top - mr.height - gap);
+  }
+  menu.style.left = Math.round(left) + "px";
+  menu.style.top = Math.round(top) + "px";
+}
+$("btn-lang").onclick = () => langMenuIsOpen() ? closeLangMenu() : openLangMenu();
+$("lang-menu-layer").addEventListener("click", e => {
+  if(e.target === $("lang-menu-layer")) closeLangMenu();
+});
+document.addEventListener("keydown", e => {
+  if(e.key !== "Escape") return;
+  if(langMenuIsOpen()) closeLangMenu();
+  else if(settingsIsOpen()) closeSettings();
+  else if(dlgIsOpen()) closeDlg({ok:false});
+  else if(jsonIsOpen()) closeJson();
+  else if(npwrIsOpen()) closeNpwr();
+});
+uiLang = getCookie("ti-ui-lang") || detectLang();
+$("theme-dark").onclick = () => applyTheme("dark");
+$("theme-light").onclick = () => applyTheme("light");
+$("btn-view-grouped").onclick = () => {
+  viewGrouping = "grouped"; applyViewPrefs(); if(currentNpwr) renderTrophies();
+};
+$("btn-view-flat").onclick = () => {
+  viewGrouping = "flat"; applyViewPrefs(); if(currentNpwr) renderTrophies();
+};
+$("btn-view-tiles").onclick = () => {
+  viewLayout = "tiles"; applyViewPrefs(); if(currentNpwr) renderTrophies();
+};
+$("btn-view-rows").onclick = () => {
+  viewLayout = "rows"; applyViewPrefs(); if(currentNpwr) renderTrophies();
+};
+$("btn-terminate").onclick = () => terminateProgram();
+applyTheme(getCookie("ti_theme") || "dark");
+viewGrouping = getCookie("ti_grouping") === "grouped" ? "grouped" : "flat";
+viewLayout = getCookie("ti_layout") === "rows" ? "rows" : "tiles";
+applyViewPrefs();
+applyI18n();
+/* fill version from /api/status, then load games */
+(async () => {
+  try{
+    const s = await fetch("/api/status").then(r => r.json());
+    $("t-version").textContent = s.version || "";
+  }catch(e){}
+})();
+loadGames();
+</script>
+</body>
+</html>

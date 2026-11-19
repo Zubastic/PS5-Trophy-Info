@@ -1,0 +1,9 @@
+build/
+gen/
+.DS_Store
+.idea
+ps5-zlib
+img/*
+!img/screenshot.png
+trophy-info.elf
+trophy-info-auto.elf
