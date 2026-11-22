@@ -635,11 +635,11 @@ struct mono_host {
    * 3=unexpected prologue */
   uint8_t isa_state[2];
   /* 0.6 slot-hook (PLT redirect at the GetOrCreate funnels): the stubs
-   * live in the TA padding (SH_UR_OFF / SH_TR_OFF), read enable + the
-   * fake image from SH_BLK_OFF and call the original body through
-   * SH_ORIG_*.  The engine only flips enable + mirrors the effective
-   * fake values; the slots stay redirected until sh_restore.  Null
-   * result / klass mismatch / enable=0 = transparent passthrough. */
+   * live in the TA .text RX tail (SH_UR_CODE_OFF / SH_TR_CODE_OFF),
+   * read enable + the fake image from SH_BLK_OFF and call the original
+   * body through SH_ORIG_*.  The engine only flips enable + mirrors the
+   * effective fake values; the slots stay redirected until sh_restore.
+   * Null result / klass mismatch / enable=0 = transparent passthrough. */
   bool sh_ok;              /* block initialized, stubs written & verified */
   bool sh_armed[2];        /* [0]=UR, [1]=TR slot redirected              */
   uint64_t sh_orig[2];     /* saved slot values (restore)                 */
@@ -648,11 +648,13 @@ struct mono_host {
   uint32_t sh_cnt_seen[2]; /* last logged activation counters (dedup)     */
   bool sh_sig_logged;      /* one-shot: thunk signature mismatch          */
   bool sh_wait_logged;     /* one-shot: slot not resolved yet             */
-  /* cave watchdog (2026-11-19): wd_x_run[0] = TA cave page 0xFF000,
-   * [1] = NE cave page 0x94000 - consecutive RWX re-assert runs (0 =
-   * page fine); wd_b_run = consecutive byte-drift restores over any
-   * watched region.  Both rate-limit their logging (first + every 100th). */
-  unsigned wd_x_run[2];
+  /* cave watchdog (2026-11-19, retargeted 2026-11-22): wd_x_run[0] = TA
+   * RX code page 0x75000 (stubs+caves), [1] = NE RX code page 0x5F000,
+   * [2] = legacy TA RW page 0xFF000 (only watched while the /rnarm RN
+   * caves are armed there) - consecutive RWX re-assert runs (0 = page
+   * fine); wd_b_run = consecutive byte-drift restores over any watched
+   * region.  Both rate-limit their logging (first + every 100th). */
+  unsigned wd_x_run[3];
   unsigned wd_b_run;
   /* first-call fake: capped hold-time early-arm retries (seam that
    * keeps mismatching must not log 10 lines/s for the whole hold) */
@@ -2165,6 +2167,31 @@ static bool g_mf_cave_ref_ok;
 static uint8_t g_mf2_cave_ref[UR1_CAVE_LEN];
 static bool g_mf2_cave_ref_ok;
 
+/* RX-tail write policy (2026-11-22): every exec area we write must read
+ * back all-zero (fresh module mapping - the .text tail is linker
+ * padding) or already match our own bytes (engine re-arm on a live
+ * host).  Anything else means the module layout differs from the build
+ * this engine was compiled for - never write (the thunk/seam signature
+ * checks do not cover the tail bytes). */
+static bool rx_area_ok(struct mono_host *h, uint64_t va, const uint8_t *want,
+                       size_t n, const char *tag) {
+  uint8_t rb[512];
+  if (n == 0 || n > sizeof(rb) ||
+      proc_read_dmap(h->pid, (uintptr_t)va, rb, n) != 0)
+    return false;
+  if (memcmp(rb, want, n) == 0)
+    return true; /* already ours */
+  for (size_t i = 0; i < n; i++) {
+    if (rb[i] != 0) {
+      plogf("%s pid=%d: RX area @0x%012" PRIx64 " NOT zero/ours (byte %zu) - "
+            "abort",
+            tag, h->pid, va, i);
+      return false;
+    }
+  }
+  return true; /* all-zero */
+}
+
 /* build the cave; ret_va is the instruction after the seam (0x34878) */
 static void mf_build_cave(uint8_t *c, uint64_t cave_va, uint64_t blk_va,
                           uint64_t ret_va) {
@@ -2191,23 +2218,34 @@ static bool mf_install(struct mono_host *h) {
   if (h->mf_ok)
     return true; /* already armed (re-arm of the same host) */
   uint64_t seam = h->map_ta + RVA_UR_LOCALQ_LASTSTORE;
-  uint64_t cave = h->map_ta + MERGE_CAVE_OFF;
+  uint64_t cave = h->map_ta + MF_CAVE_CODE_OFF;
   uint64_t blk = h->map_ta + MERGE_BLOCK_OFF;
   static const uint8_t want[5] = {0x41, 0x89, 0x44, 0x24, 0x24};
-  uint8_t orig[5], chk[MF_CAVE_LEN];
+  uint8_t orig[5];
   if (proc_read_dmap(h->pid, (uintptr_t)seam, orig, sizeof(orig)) != 0) {
     plogf("mf pid=%d: seam @0x%012" PRIx64 " unreadable", h->pid, seam);
     return false;
   }
+  /* build the cave image first - the bytes are host-independent
+   * (module-relative), so the RX area check below can recognize our own
+   * leftover from a previous engine run */
+  uint8_t c[MF_CAVE_LEN];
+  mf_build_cave(c, cave, blk, seam + 5);
+  /* stash the reference for wd_bytes_locked */
+  memcpy(g_mf_cave_ref, c, sizeof(c));
+  g_mf_cave_ref_ok = true;
   bool adopt = false;
   if (memcmp(orig, want, sizeof(want)) != 0) {
     /* not the stock store - is it OUR OWN previous E9 (the payload was
      * redeployed without /quit, so the old patch is still live in the
-     * host)?  Then adopt it: drop the old patch and upgrade the cave. */
+     * host)?  Then adopt it: drop the old patch and re-arm at the RX
+     * tail.  A legacy pre-RX-tail run left an E9 into the retired RW
+     * page (MERGE_CAVE_OFF) - adopt that too. */
     if (orig[0] == 0xe9) {
       int32_t rel;
       memcpy(&rel, orig + 1, 4);
-      if ((uint64_t)((int64_t)seam + 5 + rel) == cave)
+      uint64_t tgt = (uint64_t)((int64_t)seam + 5 + rel);
+      if (tgt == cave || tgt == h->map_ta + MERGE_CAVE_OFF)
         adopt = true;
     }
     if (!adopt) {
@@ -2217,21 +2255,23 @@ static bool mf_install(struct mono_host *h) {
     }
     plogf("mf pid=%d: adopting seam left by a previous payload run", h->pid);
     memcpy(orig, want, sizeof(orig)); /* the true original is known */
-    /* stop new cave entries while the old cave is rewritten */
+    /* stop new cave entries while the seam is re-armed; in-flight
+     * threads inside the retired RW-page cave still read the block
+     * (zeroed below = fake off) and return through 0x34878 */
     if (proc_write_dmap(h->pid, (uintptr_t)seam, orig, sizeof(orig)) != 0) {
       plogf("mf pid=%d: adopt seam restore failed", h->pid);
       return false;
     }
   }
-  /* block + cave live in linker padding - on a fresh install both MUST
-   * read back as zero; on adopt they hold our own previous patch */
-  uint8_t bchk[MF_BLOCK_LEN];
-  if (proc_read_dmap(h->pid, (uintptr_t)blk, bchk, sizeof(bchk)) != 0 ||
-      proc_read_dmap(h->pid, (uintptr_t)cave, chk, sizeof(chk)) != 0) {
-    plogf("mf pid=%d: block/cave @0x%012" PRIx64 " unreadable", h->pid, blk);
-    return false;
-  }
+  /* the fake DATA block lives in RW linker padding - on a fresh install
+   * it MUST read back as zero; on adopt it holds our own previous fake
+   * values (kept - the zero write below re-inits it) */
   if (!adopt) {
+    uint8_t bchk[MF_BLOCK_LEN];
+    if (proc_read_dmap(h->pid, (uintptr_t)blk, bchk, sizeof(bchk)) != 0) {
+      plogf("mf pid=%d: block @0x%012" PRIx64 " unreadable", h->pid, blk);
+      return false;
+    }
     for (size_t i = 0; i < sizeof(bchk); i++) {
       if (bchk[i] != 0) {
         plogf("mf pid=%d: block @0x%012" PRIx64 " NOT zero (byte %zu) - abort",
@@ -2239,38 +2279,25 @@ static bool mf_install(struct mono_host *h) {
         return false;
       }
     }
-    for (size_t i = 0; i < sizeof(chk); i++) {
-      if (chk[i] != 0) {
-        plogf("mf pid=%d: cave @0x%012" PRIx64 " NOT zero (byte %zu) - abort",
-              h->pid, cave, i);
-        return false;
-      }
-    }
   }
-  uint8_t c[MF_CAVE_LEN];
-  mf_build_cave(c, cave, blk, seam + 5);
-  /* stash the reference for wd_bytes_locked (host-independent bytes) */
-  memcpy(g_mf_cave_ref, c, sizeof(c));
-  g_mf_cave_ref_ok = true;
-  /* exec permission for the padding page (dmap writes ignore page
-   * protections, execution does not); v3 precedent: blob page made
-   * RWX through the same kernel call, mapping left RWX afterwards */
-  if (kernel_mprotect(h->pid, (intptr_t)(cave & ~(uintptr_t)0xfff), 0x1000,
-                      7) != 0) {
-    plogf("mf pid=%d: mprotect RWX failed (cave page)", h->pid);
+  /* the cave CODE area is in the .text RX tail - never write over
+   * foreign bytes (layout mismatch guard) */
+  if (!rx_area_ok(h, cave, c, sizeof(c), "mf"))
     return false;
-  }
-  /* 2026-11-19 verdict: the X bit lives only in the leaf PTE - log the
-   * arm-time baseline so a later "lost X" (page rebuild) is provable */
+  /* 2026-11-22: no kernel_mprotect anymore - the .text mapping is
+   * already executable (entry prot R|X survives mapping rebuilds, the
+   * old RW-page X lived only in the leaf PTE and was lost on every
+   * rebuild).  Log the arm-time baseline so any future lost-X on the RX
+   * page is provable. */
   {
     uint64_t pa, plen, pte;
     if (proc_getpte(h->pid, (uintptr_t)(cave & ~(uintptr_t)0xfff), &pa, &plen,
                     &pte) == 0)
-      plogf("mf pid=%d: leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
+      plogf("mf pid=%d: RX leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
             pte, (int)((pte & PROC_PG_NX) != 0),
             (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
     else
-      plogf("mf pid=%d: leaf pte probe failed after mprotect", h->pid);
+      plogf("mf pid=%d: RX leaf pte probe failed (page not resident)", h->pid);
   }
   /* 7 slot dwords + acc pad + the qword acc ptr slot: the cave must
    * never see a stale/garbage pointer there (R25) */
@@ -2312,7 +2339,7 @@ static bool mf_install(struct mono_host *h) {
   h->mf_any = false;
   h->mf_ok = true;
   plogf("mf pid=%d: Execute merge-fix armed (seam 0x%012" PRIx64
-        " -> cave 0x%012" PRIx64 ", block 0x%012" PRIx64
+        " -> RX cave 0x%012" PRIx64 ", block 0x%012" PRIx64
         ", fake enforced on every query)",
         h->pid, seam, cave, blk);
   return true;
@@ -2383,31 +2410,40 @@ static bool mf2_install(struct mono_host *h) {
   if (h->mf2_ok)
     return true;
   if (!h->mf_ok)
-    return false; /* the block/page arming belongs to the merge cave */
+    return false; /* the block arming belongs to the merge cave */
   uint64_t seam = h->map_ta + RVA_UR1_SEAM;
-  uint64_t cave = h->map_ta + UR1_CAVE_OFF;
+  uint64_t cave = h->map_ta + UR1_CAVE_CODE_OFF;
   static const uint8_t want[6] = {0x89, 0x48, 0x24, 0x4c, 0x8b, 0xf8};
-  uint8_t orig[6], chk[UR1_CAVE_LEN];
+  uint8_t orig[6];
   if (proc_read_dmap(h->pid, (uintptr_t)seam, orig, sizeof(orig)) != 0) {
     plogf("mf2 pid=%d: seam @0x%012" PRIx64 " unreadable", h->pid, seam);
     return false;
   }
+  /* build the cave image first (host-independent, see mf_install) */
+  uint8_t c[UR1_CAVE_LEN];
+  mf2_build_cave(c, cave, h->map_ta + MERGE_BLOCK_OFF, seam + 6,
+                 h->map_ta + RVA_UR_KLASS_SLOT);
+  /* stash the reference for wd_bytes_locked */
+  memcpy(g_mf2_cave_ref, c, sizeof(c));
+  g_mf2_cave_ref_ok = true;
   bool adopt = false;
   if (memcmp(orig, want, sizeof(want)) != 0) {
     if (orig[0] == 0xe9) {
       int32_t rel;
       memcpy(&rel, orig + 1, 4);
-      /* The CPU leaves a 5-byte E9 at seam+5.  Accept our own 1.0.6 seam
-       * (target == cave) and HEAL a stale 1.0.5 seam (target == cave-1,
-       * the off-by-one that killed ShellUI): the cave bytes are identical,
-       * so restoring the stock bytes and rewriting the E9 with the fixed
-       * displacement below is the whole repair. */
+      /* The CPU leaves a 5-byte E9 at seam+5.  Accept our own seam
+       * (target == the RX-tail cave) and HEAL a legacy seam: a
+       * pre-RX-tail run pointed at the retired RW page (0xFFD00), a
+       * stale 1.0.5 run at cave-1 (0xFFCFF, the off-by-one that killed
+       * ShellUI).  All three are restored to stock below and re-armed
+       * at the RX tail. */
       uint64_t tgt = (uint64_t)((int64_t)seam + 5 + rel);
       if (tgt == cave) {
         adopt = true;
-      } else if (tgt == cave - 1) {
-        plogf("mf2 pid=%d: stale 1.0.5 seam (E9 -> cave-1) - healing",
-              h->pid);
+      } else if (tgt == h->map_ta + UR1_CAVE_OFF ||
+                 tgt == h->map_ta + UR1_CAVE_OFF - 1) {
+        plogf("mf2 pid=%d: legacy RW-page seam (E9 -> 0x%05llx) - healing",
+              h->pid, (unsigned long long)(tgt - h->map_ta));
         adopt = true;
       }
     }
@@ -2424,40 +2460,22 @@ static bool mf2_install(struct mono_host *h) {
       return false;
     }
   }
-  if (proc_read_dmap(h->pid, (uintptr_t)cave, chk, sizeof(chk)) != 0) {
-    plogf("mf2 pid=%d: cave @0x%012" PRIx64 " unreadable", h->pid, cave);
+  /* the cave CODE area is in the .text RX tail - never write over
+   * foreign bytes (layout mismatch guard, see rx_area_ok) */
+  if (!rx_area_ok(h, cave, c, sizeof(c), "mf2"))
     return false;
-  }
-  if (!adopt) {
-    for (size_t i = 0; i < sizeof(chk); i++) {
-      if (chk[i] != 0) {
-        plogf("mf2 pid=%d: cave @0x%012" PRIx64 " NOT zero (byte %zu) - abort",
-              h->pid, cave, i);
-        return false;
-      }
-    }
-  }
-  uint8_t c[UR1_CAVE_LEN];
-  mf2_build_cave(c, cave, h->map_ta + MERGE_BLOCK_OFF, seam + 6,
-                 h->map_ta + RVA_UR_KLASS_SLOT);
-  /* stash the reference for wd_bytes_locked (host-independent bytes) */
-  memcpy(g_mf2_cave_ref, c, sizeof(c));
-  g_mf2_cave_ref_ok = true;
-  if (kernel_mprotect(h->pid, (intptr_t)(cave & ~(uintptr_t)0xfff), 0x1000,
-                      7) != 0) {
-    plogf("mf2 pid=%d: mprotect RWX failed (cave page)", h->pid);
-    return false;
-  }
-  /* same arm-time baseline as mf (see the verdict comment there) */
+  /* no kernel_mprotect anymore - the .text mapping is already
+   * executable (see mf_install); arm-time PTE baseline stays */
   {
     uint64_t pa, plen, pte;
     if (proc_getpte(h->pid, (uintptr_t)(cave & ~(uintptr_t)0xfff), &pa, &plen,
                     &pte) == 0)
-      plogf("mf2 pid=%d: leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
+      plogf("mf2 pid=%d: RX leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
             pte, (int)((pte & PROC_PG_NX) != 0),
             (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
     else
-      plogf("mf2 pid=%d: leaf pte probe failed after mprotect", h->pid);
+      plogf("mf2 pid=%d: RX leaf pte probe failed (page not resident)",
+            h->pid);
   }
   if (proc_write_dmap(h->pid, (uintptr_t)cave, c, sizeof(c)) != 0) {
     plogf("mf2 pid=%d: cave write failed", h->pid);
@@ -2494,7 +2512,7 @@ static bool mf2_install(struct mono_host *h) {
   memcpy(h->mf2_orig, orig, sizeof(orig));
   h->mf2_ok = true;
   plogf("mf2 pid=%d: single-tier producer cave armed (seam 0x%012" PRIx64
-        " -> cave 0x%012" PRIx64 ", fake lvl/prog/tier + acc on every "
+        " -> RX cave 0x%012" PRIx64 ", fake lvl/prog/tier + acc on every "
         "fresh UserRecord)",
         h->pid, seam, cave);
   return true;
@@ -3479,10 +3497,10 @@ static void mf_restore(struct mono_host *h) {
 /*                                                                      */
 /* The .bss slots TA_SLOT_UR / TA_SLOT_TR are the ONE choke-point each  */
 /* for UserRecord / TitleRecord creation (8 call sites each).  The      */
-/* stubs below live on the TA padding page the caves already made RWX   */
-/* and do: counter++, align the stack, call [SH_ORIG_*], then - only    */
-/* when the result is non-null, its klass matches and enable is set -   */
-/* rep-copy the effective fake image over the fresh record's value      */
+/* stubs below live in the TA .text RX tail (2026-11-22 rebuild-proof   */
+/* migration; see fake_offsets.h) and do: counter++, align the stack,   */
+/* call [SH_ORIG_*], then - only when the result is non-null, its       */
+/* klass matches and enable is set - rep-copy the effective fake image  */
 /* fields.  The cache stores the SAME object, so the fake is born into  */
 /* the cache: no external heap race, no monitoring loop.  Volatile-only */
 /* registers (rax/r10/r11/rsi/rdi/rcx), DF is clear at call boundaries  */
@@ -3495,8 +3513,9 @@ static uint8_t sh_ur_stub[0x80];
 static uint8_t sh_tr_stub[0x70];
 /* emitted lengths (sh_build_stubs): the arrays are rounded up to a
  * power-friendly size, but write/read-back must touch EXACTLY what was
- * emitted - UR 0x78 slot holds 115B and the trailing zero tail of the
- * array overlaps the TR stub's slot (0xFFB78) if written blindly. */
+ * emitted - UR 0x78 emitted in a 0x80 slot and the trailing zero tail
+ * of the array overlaps the TR stub's RX-tail slot (SH_TR_CODE_OFF =
+ * 0x75D80) if written blindly. */
 static size_t sh_ur_len, sh_tr_len;
 static bool sh_built;
 
@@ -3542,14 +3561,14 @@ static void sh_build_stubs(void) {
   o = 0;
   sh_ur_stub[o++] = 0xFF;
   sh_ur_stub[o++] = 0x05; /* inc dword [rip+SH_CNT_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_CNT_UR, SH_UR_OFF);
+  SH_RIP32(sh_ur_stub, o, SH_CNT_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0x48;
   sh_ur_stub[o++] = 0x83;
   sh_ur_stub[o++] = 0xEC;
   sh_ur_stub[o++] = 0x08; /* sub rsp,8 - keep the body's alignment */
   sh_ur_stub[o++] = 0xFF;
   sh_ur_stub[o++] = 0x15; /* call qword [rip+SH_ORIG_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_ORIG_UR, SH_UR_OFF);
+  SH_RIP32(sh_ur_stub, o, SH_ORIG_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0x48;
   sh_ur_stub[o++] = 0x85;
   sh_ur_stub[o++] = 0xC0; /* test rax,rax */
@@ -3563,7 +3582,7 @@ static void sh_build_stubs(void) {
   sh_ur_stub[o++] = 0x83;
   sh_ur_stub[o++] = 0x3D; /* cmp dword [rip+SH_EN_UR],0 - imm8 AFTER the
                            * disp32: must use SH_RIP32I */
-  SH_RIP32I(sh_ur_stub, o, SH_EN_UR, SH_UR_OFF);
+  SH_RIP32I(sh_ur_stub, o, SH_EN_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0x00;
   j1 = o;
   sh_ur_stub[o++] = 0x74;
@@ -3589,7 +3608,7 @@ static void sh_build_stubs(void) {
   sh_ur_stub[o++] = 0x4C;
   sh_ur_stub[o++] = 0x3B;
   sh_ur_stub[o++] = 0x15; /* cmp r10,[rip+RVA_UR_KLASS_SLOT] */
-  SH_RIP32(sh_ur_stub, o, RVA_UR_KLASS_SLOT, SH_UR_OFF);
+  SH_RIP32(sh_ur_stub, o, RVA_UR_KLASS_SLOT, SH_UR_CODE_OFF);
   j4 = o;
   sh_ur_stub[o++] = 0x75;
   sh_ur_stub[o++] = 0; /* jne done (not a UserRecord) */
@@ -3600,7 +3619,7 @@ static void sh_build_stubs(void) {
    * fake copy below. */
   sh_ur_stub[o++] = 0x83;
   sh_ur_stub[o++] = 0x3D; /* cmp dword [rip+SH_CAP_UR],0 */
-  SH_RIP32I(sh_ur_stub, o, SH_CAP_UR, SH_UR_OFF);
+  SH_RIP32I(sh_ur_stub, o, SH_CAP_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0x00;
   j5 = o;
   sh_ur_stub[o++] = 0x75;
@@ -3612,7 +3631,7 @@ static void sh_build_stubs(void) {
   sh_ur_stub[o++] = 0x48;
   sh_ur_stub[o++] = 0x8D;
   sh_ur_stub[o++] = 0x3D; /* lea rdi,[rip+SH_REAL_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_REAL_UR, SH_UR_OFF);
+  SH_RIP32(sh_ur_stub, o, SH_REAL_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0xB9;
   sh_ur_stub[o++] = 28;
   sh_ur_stub[o++] = 0x00;
@@ -3622,7 +3641,7 @@ static void sh_build_stubs(void) {
   sh_ur_stub[o++] = 0xA4; /* rep movsb (the real 28B) */
   sh_ur_stub[o++] = 0xC7;
   sh_ur_stub[o++] = 0x05; /* mov dword [rip+SH_CAP_UR],1 */
-  SH_RIP32W(sh_ur_stub, o, SH_CAP_UR, SH_UR_OFF);
+  SH_RIP32W(sh_ur_stub, o, SH_CAP_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0x01;
   sh_ur_stub[o++] = 0x00;
   sh_ur_stub[o++] = 0x00;
@@ -3631,7 +3650,7 @@ static void sh_build_stubs(void) {
   sh_ur_stub[o++] = 0x48;
   sh_ur_stub[o++] = 0x8D;
   sh_ur_stub[o++] = 0x35; /* lea rsi,[rip+SH_FAKE_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_FAKE_UR, SH_UR_OFF);
+  SH_RIP32(sh_ur_stub, o, SH_FAKE_UR, SH_UR_CODE_OFF);
   sh_ur_stub[o++] = 0x48;
   sh_ur_stub[o++] = 0x8D;
   sh_ur_stub[o++] = 0x78;
@@ -3665,14 +3684,14 @@ static void sh_build_stubs(void) {
   o = 0;
   sh_tr_stub[o++] = 0xFF;
   sh_tr_stub[o++] = 0x05; /* inc dword [rip+SH_CNT_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_CNT_TR, SH_TR_OFF);
+  SH_RIP32(sh_tr_stub, o, SH_CNT_TR, SH_TR_CODE_OFF);
   sh_tr_stub[o++] = 0x48;
   sh_tr_stub[o++] = 0x83;
   sh_tr_stub[o++] = 0xEC;
   sh_tr_stub[o++] = 0x08; /* sub rsp,8 */
   sh_tr_stub[o++] = 0xFF;
   sh_tr_stub[o++] = 0x15; /* call qword [rip+SH_ORIG_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_ORIG_TR, SH_TR_OFF);
+  SH_RIP32(sh_tr_stub, o, SH_ORIG_TR, SH_TR_CODE_OFF);
   sh_tr_stub[o++] = 0x48;
   sh_tr_stub[o++] = 0x85;
   sh_tr_stub[o++] = 0xC0; /* test rax,rax */
@@ -3683,7 +3702,7 @@ static void sh_build_stubs(void) {
   sh_tr_stub[o++] = 0; /* je done (null result) */
   sh_tr_stub[o++] = 0x83;
   sh_tr_stub[o++] = 0x3D; /* cmp dword [rip+SH_EN_TR],0 */
-  SH_RIP32I(sh_tr_stub, o, SH_EN_TR, SH_TR_OFF);
+  SH_RIP32I(sh_tr_stub, o, SH_EN_TR, SH_TR_CODE_OFF);
   sh_tr_stub[o++] = 0x00;
   j1 = o;
   sh_tr_stub[o++] = 0x74;
@@ -3691,7 +3710,7 @@ static void sh_build_stubs(void) {
   sh_tr_stub[o++] = 0x48;
   sh_tr_stub[o++] = 0x83;
   sh_tr_stub[o++] = 0x3D; /* cmp qword [rip+SH_KLS_TR],0 */
-  SH_RIP32I(sh_tr_stub, o, SH_KLS_TR, SH_TR_OFF);
+  SH_RIP32I(sh_tr_stub, o, SH_KLS_TR, SH_TR_CODE_OFF);
   sh_tr_stub[o++] = 0x00;
   j2 = o;
   sh_tr_stub[o++] = 0x74;
@@ -3717,14 +3736,14 @@ static void sh_build_stubs(void) {
   sh_tr_stub[o++] = 0x4C;
   sh_tr_stub[o++] = 0x3B;
   sh_tr_stub[o++] = 0x15; /* cmp r10,[rip+SH_KLS_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_KLS_TR, SH_TR_OFF);
+  SH_RIP32(sh_tr_stub, o, SH_KLS_TR, SH_TR_CODE_OFF);
   j5 = o;
   sh_tr_stub[o++] = 0x75;
   sh_tr_stub[o++] = 0; /* jne done */
   sh_tr_stub[o++] = 0x48;
   sh_tr_stub[o++] = 0x8D;
   sh_tr_stub[o++] = 0x35; /* lea rsi,[rip+SH_FAKE_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_FAKE_TR, SH_TR_OFF);
+  SH_RIP32(sh_tr_stub, o, SH_FAKE_TR, SH_TR_CODE_OFF);
   sh_tr_stub[o++] = 0x48;
   sh_tr_stub[o++] = 0x8D;
   sh_tr_stub[o++] = 0x78;
@@ -3739,7 +3758,7 @@ static void sh_build_stubs(void) {
   sh_tr_stub[o++] = 0x44;
   sh_tr_stub[o++] = 0x8B;
   sh_tr_stub[o++] = 0x1D; /* mov r11d,[rip+SH_HID_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_HID_TR, SH_TR_OFF);
+  SH_RIP32(sh_tr_stub, o, SH_HID_TR, SH_TR_CODE_OFF);
   sh_tr_stub[o++] = 0x44;
   sh_tr_stub[o++] = 0x88;
   sh_tr_stub[o++] = 0x58;
@@ -3771,7 +3790,10 @@ static void sh_try_locked(struct mono_host *h) {
   static const uint8_t sig[2][5] = {TA_THUNK_SIG_UR, TA_THUNK_SIG_TR};
   static const uint64_t slot_off[2] = {TA_SLOT_UR, TA_SLOT_TR};
   static const uint64_t thunk_off[2] = {TA_THUNK_UR, TA_THUNK_TR};
-  static const uint64_t stub_off[2] = {SH_UR_OFF, SH_TR_OFF};
+  static const uint64_t stub_off[2] = {SH_UR_CODE_OFF, SH_TR_CODE_OFF};
+  /* retired RW-page stub addresses (pre-RX-tail payloads): a live host
+   * updated without a ShellUI restart still has its slots pointed there */
+  static const uint64_t legacy_stub_off[2] = {SH_UR_OFF, SH_TR_OFF};
   static const uint64_t orig_off[2] = {SH_ORIG_UR, SH_ORIG_TR};
   static const char *sh_name[2] = {"UR", "TR"};
 
@@ -3838,33 +3860,35 @@ static void sh_try_locked(struct mono_host *h) {
         proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_CNT_UR), &zero64,
                         8) != 0)
       return; /* unreadable host - retry on the next tick */
-    /* exec permission for the padding page (mf cave precedent: v3 blob
-     * page made RWX through the same kernel call, mapping stays RWX) */
-    if (kernel_mprotect(
-            h->pid,
-            (intptr_t)((h->map_ta + SH_BLK_OFF) & ~(uintptr_t)0xFFF), 0x1000,
-            7) != 0) {
-      plogf("sh pid=%d: mprotect RWX failed (stub page)", h->pid);
+    /* no kernel_mprotect anymore (2026-11-22): the stub CODE moved into
+     * the .text RX tail (already executable, rebuild-proof - see
+     * fake_offsets.h); the data block stays on the RW page where dmap
+     * writes do not care about protections */
+    /* RX-tail layout guard: the stub areas must read all-zero (fresh
+     * module) or already match our own bytes (re-arm on a live host) */
+    if (!rx_area_ok(h, h->map_ta + SH_UR_CODE_OFF, sh_ur_stub, sh_ur_len,
+                    "sh") ||
+        !rx_area_ok(h, h->map_ta + SH_TR_CODE_OFF, sh_tr_stub, sh_tr_len,
+                    "sh"))
       return;
-    }
     /* write + verify the EXACT emitted lengths: the arrays are padded
      * (0x80/0x70) and the UR array's zero tail would overlap the TR
-     * stub's slot (0xFFB78) and corrupt the read-back compare */
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_UR_OFF),
+     * stub's slot and corrupt the read-back compare */
+    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_UR_CODE_OFF),
                         sh_ur_stub, sh_ur_len) != 0 ||
-        proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_TR_OFF),
+        proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_TR_CODE_OFF),
                         sh_tr_stub, sh_tr_len) != 0)
       return;
     {
       uint8_t rb[0x80];
-      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + SH_UR_OFF), rb,
+      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + SH_UR_CODE_OFF), rb,
                          sh_ur_len) != 0 ||
           memcmp(rb, sh_ur_stub, sh_ur_len) != 0)
         return;
     }
     {
       uint8_t rb[0x80];
-      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + SH_TR_OFF), rb,
+      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + SH_TR_CODE_OFF), rb,
                          sh_tr_len) != 0 ||
           memcmp(rb, sh_tr_stub, sh_tr_len) != 0)
         return;
@@ -3875,9 +3899,10 @@ static void sh_try_locked(struct mono_host *h) {
     h->sh_cnt_seen[0] = 0;
     h->sh_cnt_seen[1] = 0;
     h->sh_ok = true;
-    plogf("sh pid=%d: stubs written (UR @0x%05llx, TR @0x%05llx), "
+    plogf("sh pid=%d: RX stubs written (UR @0x%05llx, TR @0x%05llx), "
           "slots pending",
-          h->pid, (unsigned long long)SH_UR_OFF, (unsigned long long)SH_TR_OFF);
+          h->pid, (unsigned long long)SH_UR_CODE_OFF,
+          (unsigned long long)SH_TR_CODE_OFF);
   }
 
   for (int t = 0; t < 2; t++) {
@@ -3887,9 +3912,11 @@ static void sh_try_locked(struct mono_host *h) {
       continue;
     if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &v) != 0)
       return;
-    if (v == stub_va) {
+    if (v == stub_va || v == h->map_ta + legacy_stub_off[t]) {
       /* a previous engine run left the redirect live: adopt it (the
-       * padding block with the saved orig survives in the host) */
+       * data block with the saved orig survives in the host).  legacy =
+       * a pre-RX-tail payload pointed the slot at the retired RW-page
+       * stub (0xFFB00/0xFFB78) - re-point it at the RX-tail stub. */
       if (rd_u64(h->pid, (uintptr_t)(h->map_ta + orig_off[t]), &orig) != 0 ||
           !(orig >= h->map_ta + TA_TEXT_LO && orig < h->map_ta + TA_TEXT_HI)) {
         if (!h->sh_wait_logged) {
@@ -3901,6 +3928,22 @@ static void sh_try_locked(struct mono_host *h) {
         return;
       }
       h->sh_orig[t] = orig;
+      if (v != stub_va) {
+        if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + slot_off[t]),
+                            &stub_va, 8) != 0)
+          return;
+        {
+          uint64_t rb;
+          if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &rb) != 0 ||
+              rb != stub_va)
+            return;
+        }
+        h->sh_armed[t] = true;
+        plogf("sh pid=%d: %s legacy slot re-pointed -> RX stub 0x%05llx "
+              "(orig 0x%012" PRIx64 ")",
+              h->pid, sh_name[t], (unsigned long long)stub_off[t], orig);
+        continue;
+      }
       h->sh_armed[t] = true;
       plogf("sh pid=%d: %s slot already ours (adopt), orig 0x%012" PRIx64,
             h->pid, sh_name[t], orig);
@@ -5457,7 +5500,7 @@ static bool ne_install(struct mono_host *h); /* RNPS decrypt seam (below) */
 static void install_cachefake(struct mono_host *h) {
   bool verbose = !h->cf_diag_done;
   h->cf_diag_done = true;
-  plog("install pid=%d: v5-b cachefake (no injection, no .text patches)",
+  plog("install pid=%d: v5-b cachefake (RX-tail exec caves, no injection)",
        h->pid);
   int rc = cf_chain_resolve(h, verbose);
   /* merge-fix: redirect Execute's last T2 store through the field-copy
@@ -5852,7 +5895,7 @@ static void cmd_dmem_http(int fd, const char *req) {
 /* read), (c) every physical read must land inside the kernel dmap window */
 /* (DRAM itself sits far above 4GB on PS5), (d) no mdbg calls on          */
 /* unvalidated ranges.  Userland pages of any protection (incl. r-x) are  */
-/* proven dmap-safe (PHU verdict).                                        */
+/* proven dmap-safe (on console).                                         */
 /*                                                                       */
 /* vm_map entry layout (ps5-payload-sdk crt/kernel.c kernel_get_vmem_    */
 /* entry; matches the 13.60 kernel decompile): +0x08 next, +0x10 left,   */
@@ -7195,16 +7238,21 @@ static void *cc_watch_thread(void *arg) {
  * ioctl(0xC0105203, {buf,size}) -> close (the same path our /rnpsdec
  * command uses).  The only call site is 0x56963; the caller resumes at
  * 0x56968 and reads eax (args.error).  A 5-byte E9 at the seam (it eats
- * "push rbp; mov rbp,rsp; push r15") redirects into a cave inside this
- * module's own RW padding: PT_LOAD va 0x90000 filesz 0x46a8 memsz 0x8000,
- * so 0x946a8..0x98000 is linker slack; the 0x94000 page is made RWX with
- * the proven kernel_mprotect call.  The trampoline re-executes the eaten
- * prologue, records rdi/rsi (buffer/size) into cave slots and swaps the
- * ret address to cave2.  Cave2 first probes the container header in front
- * of the buffer (RNPSHEDR magic + f1c/f24 consistency; result lands in the
- * slot block, scan is skipped entirely when the magic is absent), then
- * scans the DECRYPTED buffer for the two Hermes offline-gate signatures
- * and reports hit VAs through the slots.
+ * "push rbp; mov rbp,rsp; push r15") redirects into a cave in the RX
+ * tail of this module's own .text mapping (2026-11-22 rebuild-proof X
+ * migration: executable bytes live in already-executable mappings, the
+ * entry prot R|X survives mapping rebuilds - the old RW-padding page
+ * 0x94000 lost its kernel_mprotect X on every rebuild and the first
+ * fetch faulted at cave+0).  The trampoline re-executes the eaten
+ * prologue, records rdi/rsi (buffer/size) into the slot block and swaps
+ * the ret address to cave2.  Cave2 first probes the container header in
+ * front of the buffer (RNPSHEDR magic + f1c/f24 consistency; result
+ * lands in the slot block, scan is skipped entirely when the magic is
+ * absent), then scans the DECRYPTED buffer for the two Hermes
+ * offline-gate signatures and reports hit VAs through the slots.
+ * The slot block (DATA) stays in the RW padding: PT_LOAD va 0x90000
+ * filesz 0x46a8 memsz 0x8000, so 0x946a8..0x98000 is RW linker slack
+ * whose entry prot R|W survives rebuilds by itself.
  * The payload poller picks the slots up and applies the byte patches via
  * the dmap write path (HBC pages are RX inside the host, and in-process
  * writes would fault - kernel copyout/copyin does not care). */
@@ -7213,10 +7261,22 @@ static void *cc_watch_thread(void *arg) {
 #define NE_SEAM_CONT  0x5e1e6 /* unused: cont re-executed inside trampoline */
 #define NE_CALLSITE   0x56963
 #define NE_RETC       0x56968
-#define NE_CAVE_T     0x94700
-#define NE_CAVE_2     0x94780
+/* Cave CODE moved into the RX tail of the .text mapping (2026-11-22
+ * rebuild-proof X migration - see the merge-cave note in fake_offsets.h):
+ * .text va 0..0x5FB2E, tail padding 0x5FB2E..0x60000 on page 0x5F000.
+ * The slot block stays in the RW padding (entry prot R|W survives
+ * rebuilds by itself).  The RX tail is 1234 bytes: tramp 36 @0x5FB40 +
+ * body 485 @0x5FB80 fit with over 700 bytes spare. */
+#define NE_CODE_PAGE  0x5F000
+#define NE_CAVE_T     0x5FB40
+#define NE_CAVE_2     0x5FB80
+/* slot block (DATA, RW linker slack - unchanged by the RX migration) */
 #define NE_SLOTS      0x94980
+/* RETIRED RW-page addresses (pre-2026-11-22 payloads): kept ONLY so
+ * ne_install can adopt a seam left by an older engine run on a live
+ * host (legacy tramp 0x94700, body 0x94780). */
 #define NE_CAVE_PAGE  0x94000
+#define NE_CAVE_T_LEGACY 0x94700
 /* slot block layout (offsets into NE_SLOTS) */
 #define NE_SL_EAX     0x00 /* u32 saved retval */
 #define NE_SL_BUF     0x08 /* u64 decrypt buffer */
@@ -7229,21 +7289,26 @@ static void *cc_watch_thread(void *arg) {
 #define NE_SL_HBCLEN  0x3c /* u32 HBC length from the container header (f24) */
 #define NE_SLOTS_LEN  0x40
 
+/* Tramp/body are anchored to the RX-tail bases (0x5FB40/0x5FB80): every
+ * disp32 below was recomputed for them (buf/size/HDROK/HBCLEN, the
+ * HIT/RUN counters -> NE_SLOTS at 0x94980, lea -> cave2, final jmps ->
+ * 0x5e1e6 / 0x56968; verified offline against the retired-array targets
+ * before the move). */
 static const uint8_t ne_tramp[36] = {
-  0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x48, 0x89, 0x3d, 0x7b, 0x02, 0x00, 0x00, 0x48, 0x89, 0x35,
-  0x7c, 0x02, 0x00, 0x00, 0x48, 0x8d, 0x05, 0x65, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x08, 0xe9,
-  0xc2, 0x9a, 0xfc, 0xff,
+  0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x48, 0x89, 0x3d, 0x3b, 0x4e, 0x03, 0x00, 0x48, 0x89, 0x35,
+  0x3c, 0x4e, 0x03, 0x00, 0x48, 0x8d, 0x05, 0x25, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x08, 0xe9,
+  0x82, 0xe6, 0xff, 0xff,
 };
 
 static const uint8_t ne_body[485] = {
-  0x89, 0x05, 0xfa, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x05, 0xfb, 0x01, 0x00, 0x00, 0x48, 0x8b, 0x15,
-  0xfc, 0x01, 0x00, 0x00, 0xc7, 0x05, 0x1a, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb9, 0x20,
+  0x89, 0x05, 0xfa, 0x4d, 0x03, 0x00, 0x48, 0x8b, 0x05, 0xfb, 0x4d, 0x03, 0x00, 0x48, 0x8b, 0x15,
+  0xfc, 0x4d, 0x03, 0x00, 0xc7, 0x05, 0x1a, 0x4e, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb9, 0x20,
   0x0b, 0x00, 0x00, 0x48, 0x29, 0xc8, 0x81, 0x38, 0x52, 0x4e, 0x50, 0x53, 0x75, 0x50, 0x90, 0x90,
   0x90, 0x90, 0x81, 0x78, 0x04, 0x48, 0x45, 0x44, 0x52, 0x75, 0x43, 0x90, 0x90, 0x90, 0x90, 0x39,
   0x48, 0x1c, 0x75, 0x1c, 0x90, 0x90, 0x90, 0x90, 0x39, 0x50, 0x24, 0x75, 0x13, 0x90, 0x90, 0x90,
-  0x90, 0xc7, 0x05, 0xdd, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0d, 0x90, 0x90, 0x90,
-  0xc7, 0x05, 0xce, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x48, 0x01, 0xc8, 0x8b, 0x88, 0x24,
-  0x00, 0x00, 0x00, 0x89, 0x0d, 0xc3, 0x01, 0x00, 0x00, 0xeb, 0x1d, 0x90, 0x90, 0x90, 0x48, 0x01,
+  0x90, 0xc7, 0x05, 0xdd, 0x4d, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0d, 0x90, 0x90, 0x90,
+  0xc7, 0x05, 0xce, 0x4d, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x48, 0x01, 0xc8, 0x8b, 0x88, 0x24,
+  0x00, 0x00, 0x00, 0x89, 0x0d, 0xc3, 0x4d, 0x03, 0x00, 0xeb, 0x1d, 0x90, 0x90, 0x90, 0x48, 0x01,
   0xc8, 0x81, 0xc1, 0x10, 0x00, 0x00, 0x00, 0x81, 0xf9, 0x60, 0x0b, 0x00, 0x00, 0x72, 0x94, 0x90,
   0x90, 0x90, 0x90, 0xe9, 0x42, 0x01, 0x00, 0x00, 0x48, 0x8d, 0x4c, 0x10, 0xe0, 0x48, 0x39, 0xc8,
   0x0f, 0x87, 0x34, 0x01, 0x00, 0x00, 0x0f, 0xb6, 0x10, 0x80, 0xfa, 0x34, 0x74, 0x15, 0x90, 0x90,
@@ -7254,7 +7319,7 @@ static const uint8_t ne_body[485] = {
   0xca, 0x90, 0x90, 0x90, 0x90, 0xeb, 0xc4, 0x90, 0x90, 0x90, 0x81, 0x78, 0x07, 0x00, 0x00, 0x00,
   0x00, 0x75, 0xb8, 0x90, 0x90, 0x90, 0x90, 0x81, 0x78, 0x0b, 0x2e, 0x04, 0x06, 0x05, 0x75, 0xab,
   0x90, 0x90, 0x90, 0x90, 0x0f, 0xb7, 0x50, 0x0f, 0x81, 0xfa, 0x34, 0x0a, 0x00, 0x00, 0x75, 0x9b,
-  0x90, 0x90, 0x90, 0x90, 0x48, 0x89, 0x05, 0xed, 0x00, 0x00, 0x00, 0xff, 0x05, 0xef, 0x00, 0x00,
+  0x90, 0x90, 0x90, 0x90, 0x48, 0x89, 0x05, 0xed, 0x4c, 0x03, 0x00, 0xff, 0x05, 0xef, 0x4c, 0x03,
   0x00, 0xeb, 0x88, 0x90, 0x90, 0x90, 0x81, 0x38, 0x71, 0x09, 0x6c, 0x40, 0x0f, 0x85, 0x79, 0xff,
   0xff, 0xff, 0x0f, 0xb7, 0x50, 0x04, 0x81, 0xfa, 0x0f, 0x0f, 0x00, 0x00, 0x0f, 0x85, 0x69, 0xff,
   0xff, 0xff, 0x0f, 0xb6, 0x50, 0x06, 0x80, 0xfa, 0x09, 0x0f, 0x85, 0x5c, 0xff, 0xff, 0xff, 0x0f,
@@ -7264,9 +7329,9 @@ static const uint8_t ne_body[485] = {
   0x27, 0xff, 0xff, 0xff, 0x81, 0x78, 0x10, 0x75, 0x08, 0x8e, 0x06, 0x0f, 0x85, 0x1a, 0xff, 0xff,
   0xff, 0x81, 0x78, 0x14, 0x0f, 0x08, 0x08, 0x07, 0x0f, 0x85, 0x0d, 0xff, 0xff, 0xff, 0x81, 0x78,
   0x18, 0x75, 0x07, 0x8e, 0x06, 0x0f, 0x85, 0x00, 0xff, 0xff, 0xff, 0x81, 0x78, 0x1c, 0x0f, 0x08,
-  0x07, 0x02, 0x0f, 0x85, 0xf3, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x05, 0x59, 0x00, 0x00, 0x00, 0xff,
-  0x05, 0x5b, 0x00, 0x00, 0x00, 0xe9, 0xe1, 0xfe, 0xff, 0xff, 0x8b, 0x05, 0x20, 0x00, 0x00, 0x00,
-  0xe9, 0x03, 0x20, 0xfc, 0xff,
+  0x07, 0x02, 0x0f, 0x85, 0xf3, 0xfe, 0xff, 0xff, 0x48, 0x89, 0x05, 0x59, 0x4c, 0x03, 0x00, 0xff,
+  0x05, 0x5b, 0x4c, 0x03, 0x00, 0xe9, 0xe1, 0xfe, 0xff, 0xff, 0x8b, 0x05, 0x20, 0x4c, 0x03, 0x00,
+  0xe9, 0x03, 0x6c, 0xff, 0xff,
 };
 
 static bool g_ne_installed;
@@ -7276,25 +7341,29 @@ static uint32_t g_ne_run25, g_ne_run13;
 static bool g_ne_probe_logged;
 
 /* ------------------------------------------------------------------ */
-/* Cave watchdog (2026-11-19): per-tick self-heal for the lost-X page
- * rebuild.  VERDICT: the arm-time kernel_mprotect(RWX) writes the X bit
- * ONLY into the leaf PTE; when the kernel rebuilds the mapping under
- * memory pressure (page-out/page-in, superpage demote) the page returns
- * with the vm_map_entry prot (R|W for the TA/NE RW padding) and the
- * first fetch of a cave faults exactly at its E9 target - both
- * SceShellUI SIGSEGVs hit IP = cave+0 while the SH stub on the SAME
- * page had been executed minutes earlier (bytes fine, X gone).  The RN
- * caves are immune (they sit in the RX .text padding, entry prot R|X);
- * the blob is anonymous RWX; the TA 0xFF000 and NE 0x94000 RW pages are
- * the exposed ones - exactly what is watched here. */
+/* Cave watchdog (2026-11-19, retargeted 2026-11-22): per-tick self-heal
+ * for the lost-X page rebuild.  VERDICT: the arm-time kernel_mprotect
+ * (RWX) writes the X bit ONLY into the leaf PTE; when the kernel
+ * rebuilds the mapping under memory pressure (page-out/page-in,
+ * superpage demote) the page returns with the vm_map_entry prot (R|W
+ * for the TA/NE RW padding) and the first fetch of a cave faults
+ * exactly at its E9 target - both SceShellUI SIGSEGVs hit IP = cave+0
+ * while the SH stub on the SAME page had been executed minutes earlier
+ * (bytes fine, X gone).  FIX (2026-11-22): all exec code moved into RX
+ * .text tails (entry prot R|X survives rebuilds by itself), so the
+ * watchdog is now TELEMETRY for the RX pages (idx 0/1) plus a real
+ * re-assert guard for the one exec-patched page that must stay RW:
+ * the legacy /rnarm RN caves on the retired TA RW page (idx 2). */
 
 #define WD_BYTES_MAX 512
 _Static_assert(sizeof(ne_body) <= WD_BYTES_MAX, "wd buffer too small");
 
-/* PTE probe + RWX re-assert for one exec-patched page.  idx: 0 = TA
- * cave page, 1 = NE cave page (log rate-limit slot).  A failed probe =
- * page not resident right now: it pages back in with the entry prot
- * (no X), so it is treated exactly like a lost-X leaf. */
+/* PTE probe + RWX re-assert for one exec-patched page.  idx: 0 = TA RX
+ * code page 0x75000, 1 = NE RX code page 0x5F000, 2 = legacy TA RW page
+ * 0xFF000 (only watched while the /rnarm RN caves are armed there;
+ * log rate-limit slot).  A failed probe = page not resident right now:
+ * it pages back in with the entry prot (no X), so it is treated exactly
+ * like a lost-X leaf. */
 static void wd_page_locked(struct mono_host *h, unsigned idx,
                            const char *tag, uint64_t page) {
   uint64_t pa, plen, pte = 0;
@@ -7350,38 +7419,46 @@ static void wd_bytes_locked(struct mono_host *h, const char *tag, uint64_t va,
 /* every exec-patched region of one host, both protections, one call.
  * Caller holds g_hosts_mtx and has filtered dead/unsane hosts. */
 static void wd_caves_locked(struct mono_host *h) {
-  /* the TA padding page 0xFF000 hosts EVERYTHING exec-patched in TA:
-   * mf cave (0xFFC00), mf2 cave (0xFFD00), SH block + both stubs
-   * (0xFFAA0..0xFFC00) - one leaf PTE covers them all */
+  /* idx 0: the TA .text RX tail (page 0x75000) hosts ALL TA exec code
+   * now - mf cave (0x75E00), mf2 cave (0x75EB0), both SH stubs
+   * (0x75D00/0x75D80) - one leaf PTE covers them all.  Telemetry: the
+   * entry prot R|X should keep it executable through rebuilds. */
   if (h->mf_ok || h->mf2_ok || h->sh_ok)
-    wd_page_locked(h, 0, "mf", h->map_ta + (MERGE_CAVE_OFF & ~0xFFFUL));
+    wd_page_locked(h, 0, "ta-rx", h->map_ta + TA_RX_CODE_PAGE);
   if (h->mf_ok && g_mf_cave_ref_ok)
-    wd_bytes_locked(h, "mf cave", h->map_ta + MERGE_CAVE_OFF, g_mf_cave_ref,
-                    MF_CAVE_LEN);
+    wd_bytes_locked(h, "mf cave", h->map_ta + MF_CAVE_CODE_OFF,
+                    g_mf_cave_ref, MF_CAVE_LEN);
   if (h->mf2_ok && g_mf2_cave_ref_ok)
-    wd_bytes_locked(h, "mf2 cave", h->map_ta + UR1_CAVE_OFF, g_mf2_cave_ref,
-                    UR1_CAVE_LEN);
+    wd_bytes_locked(h, "mf2 cave", h->map_ta + UR1_CAVE_CODE_OFF,
+                    g_mf2_cave_ref, UR1_CAVE_LEN);
   /* SH stubs: static emitted bytes; clamp to the region each stub owns -
-   * never compare past SH_TR_OFF (UR) / SH_REAL_UR (TR), where the next
-   * stub and the runtime-captured real-UR scratch live */
+   * never compare past SH_TR_CODE_OFF (UR) / SH_TR_CODE_OFF+0x80 (TR),
+   * where the next stub's slot begins in the RX tail */
   if (h->sh_ok && sh_built) {
-    size_t n = sh_ur_len < (SH_TR_OFF - SH_UR_OFF)
+    size_t n = sh_ur_len < (SH_TR_CODE_OFF - SH_UR_CODE_OFF)
                    ? sh_ur_len
-                   : (SH_TR_OFF - SH_UR_OFF);
-    wd_bytes_locked(h, "sh ur stub", h->map_ta + SH_UR_OFF, sh_ur_stub, n);
-    n = sh_tr_len < (SH_REAL_UR - SH_TR_OFF) ? sh_tr_len
-                                             : (SH_REAL_UR - SH_TR_OFF);
-    wd_bytes_locked(h, "sh tr stub", h->map_ta + SH_TR_OFF, sh_tr_stub, n);
+                   : (SH_TR_CODE_OFF - SH_UR_CODE_OFF);
+    wd_bytes_locked(h, "sh ur stub", h->map_ta + SH_UR_CODE_OFF, sh_ur_stub, n);
+    n = sh_tr_len < (MF_CAVE_CODE_OFF - SH_TR_CODE_OFF)
+            ? sh_tr_len
+            : (MF_CAVE_CODE_OFF - SH_TR_CODE_OFF);
+    wd_bytes_locked(h, "sh tr stub", h->map_ta + SH_TR_CODE_OFF, sh_tr_stub, n);
   }
-  /* NE cave page (libNativeExtensions): tramp + body caves; the slot
-   * block is runtime data - deliberately not watched */
+  /* idx 1: the NE .text RX tail (page 0x5F000) - tramp + body caves;
+   * the slot block is RW runtime data - deliberately not watched */
   if (g_ne_installed && g_ne_pid == h->pid && g_ne_map) {
-    wd_page_locked(h, 1, "ne", g_ne_map + NE_CAVE_PAGE);
+    wd_page_locked(h, 1, "ne-rx", g_ne_map + NE_CODE_PAGE);
     wd_bytes_locked(h, "ne tramp", g_ne_map + NE_CAVE_T, ne_tramp,
                     sizeof(ne_tramp));
     wd_bytes_locked(h, "ne body", g_ne_map + NE_CAVE_2, ne_body,
                     sizeof(ne_body));
   }
+  /* idx 2: the legacy RN caves (/rnarm, 245B) did NOT fit in the RX
+   * tail after the SH/mf/mf2 code - they stay on the retired RW page,
+   * whose kernel_mprotect X lives only in the leaf PTE: this one is a
+   * REAL re-assert guard, not just telemetry */
+  if ((h->rn_ok || h->rn2_ok || h->rn5_ok) && h->map_ta)
+    wd_page_locked(h, 2, "rn-rw", h->map_ta + (MERGE_CAVE_OFF & ~0xFFFUL));
 }
 
 /* arm the decrypt seam in the host's libNativeExtensions (once per host) */
@@ -7402,8 +7479,16 @@ static bool ne_install(struct mono_host *h) {
   uint64_t base = (uint64_t)mb;
   static const uint8_t seam_orig[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
   static const uint8_t call_orig[5] = {0xE8, 0x78, 0x78, 0x00, 0x00};
-  static const uint8_t seam_jmp[5] = {0xE9, 0x1b, 0x65, 0x03, 0x00};
-  uint8_t seam[6], callb[5], cave[sizeof(ne_tramp) + sizeof(ne_body)];
+  /* the E9 is computed at runtime: both ends are module-relative, so the
+   * displacement is the same on every host (0x5FB40 - (0x5e1e0 + 5) =
+   * 0x195b) - a static array would go stale if the cave ever moved */
+  uint8_t seam_jmp[5];
+  {
+    int32_t sj = (int32_t)(NE_CAVE_T - (NE_SEAM + 5));
+    seam_jmp[0] = 0xE9;
+    memcpy(seam_jmp + 1, &sj, 4);
+  }
+  uint8_t seam[6], callb[5];
   if (proc_read_dmap(h->pid, base + NE_SEAM, seam, sizeof(seam)) != 0 ||
       proc_read_dmap(h->pid, base + NE_CALLSITE, callb, sizeof(callb)) != 0) {
     plog("NE pid=%d: seam @0x%012llx unreadable", h->pid,
@@ -7413,13 +7498,18 @@ static bool ne_install(struct mono_host *h) {
   bool adopted = false;
   if (memcmp(seam, seam_orig, sizeof(seam)) != 0) {
     /* not the stock prologue: is it OUR OWN previous E9 (payload was
-     * redeployed without a ShellUI restart)?  Then adopt: the cave
-     * bytes below are constant, rewriting them is idempotent. */
+     * redeployed without a ShellUI restart)?  Accept both the fresh
+     * RX-tail target and the retired RW-page target (0x94700) a legacy
+     * pre-RX-tail run left behind.  Either way: restore the stock
+     * prologue first (no new cave entries while the caves are written;
+     * in-flight threads inside the retired RW cave read the slot block
+     * - zeroed below - and return through 0x5e1e6 harmlessly), then
+     * re-arm at the RX tail. */
     if (seam[0] == 0xE9) {
       int32_t rel;
       memcpy(&rel, seam + 1, 4);
-      if ((uint64_t)((int64_t)(base + NE_SEAM + 5) + rel) ==
-          base + NE_CAVE_T)
+      uint64_t tgt = (uint64_t)((int64_t)(base + NE_SEAM + 5) + rel);
+      if (tgt == base + NE_CAVE_T || tgt == base + NE_CAVE_T_LEGACY)
         adopted = true;
     }
     if (!adopted) {
@@ -7429,42 +7519,49 @@ static bool ne_install(struct mono_host *h) {
            seam[2], seam[3], seam[4], seam[5]);
       return false;
     }
-    plog("NE pid=%d: adopting seam left by a previous payload run", h->pid);
-  }
-  if (!adopted) {
-    if (memcmp(callb, call_orig, sizeof(callb)) != 0) {
-      plog("NE pid=%d: call site @0x%012llx mismatch: %02x %02x %02x %02x %02x",
-           h->pid, (unsigned long long)(base + NE_CALLSITE), callb[0], callb[1],
-           callb[2], callb[3], callb[4]);
-      return false;
-    }
-    if (proc_read_dmap(h->pid, base + NE_CAVE_T, cave, sizeof(cave)) != 0) {
-      plog("NE pid=%d: cave unreadable", h->pid);
-      return false;
-    }
-    for (size_t i = 0; i < sizeof(cave); i++) {
-      if (cave[i] != 0) {
-        plog("NE pid=%d: cave @0x%012llx NOT zero (byte %zu) - abort", h->pid,
-             (unsigned long long)(base + NE_CAVE_T), i);
+    if (memcmp(seam_jmp, seam, sizeof(seam_jmp)) != 0) {
+      /* a legacy RW-page seam (or a stale one): stop new entries while
+       * the caves are moved; if the seam already points at the RX tail
+       * this rewrite is a no-op byte-wise */
+      memcpy(seam, seam_orig, sizeof(seam_orig));
+      if (proc_write_dmap(h->pid, base + NE_SEAM, seam, sizeof(seam)) != 0) {
+        plog("NE pid=%d: adopt seam restore failed", h->pid);
         return false;
       }
     }
+    plog("NE pid=%d: adopting seam left by a previous payload run", h->pid);
   }
-  if (kernel_mprotect(h->pid, (intptr_t)(base + NE_CAVE_PAGE), 0x1000, 7) !=
-      0) {
-    plog("NE pid=%d: mprotect RWX failed (cave page)", h->pid);
+  /* the call site is module code we never patch - verify it on EVERY
+   * install (fresh or adopt): a different NE build must never get a
+   * trampoline anchored to 11.20 displacements */
+  if (memcmp(callb, call_orig, sizeof(callb)) != 0) {
+    plog("NE pid=%d: call site @0x%012llx mismatch: %02x %02x %02x %02x %02x",
+         h->pid, (unsigned long long)(base + NE_CALLSITE), callb[0], callb[1],
+         callb[2], callb[3], callb[4]);
     return false;
   }
-  /* arm-time baseline (same lost-X verdict as mf/mf2) */
+  /* RX-tail layout guard: the cave areas must read all-zero (fresh
+   * module - the .text tail is linker padding) or already match our own
+   * bytes (re-arm on a live host) */
+  if (!rx_area_ok(h, base + NE_CAVE_T, ne_tramp, sizeof(ne_tramp), "NE") ||
+      !rx_area_ok(h, base + NE_CAVE_2, ne_body, sizeof(ne_body), "NE"))
+    return false;
+  /* 2026-11-22: no kernel_mprotect anymore - the cave CODE lives in the
+   * .text RX tail (already executable; entry prot R|X survives mapping
+   * rebuilds, the old RW-page X lived only in the leaf PTE and was lost
+   * on every rebuild).  The slot block stays in the RW padding where
+   * dmap writes do not care about protections.  Arm-time baseline so
+   * any future lost-X on the RX page is provable. */
   {
     uint64_t pa, plen, pte;
-    if (proc_getpte(h->pid, (uintptr_t)(base + NE_CAVE_PAGE), &pa, &plen,
+    if (proc_getpte(h->pid, (uintptr_t)(base + NE_CODE_PAGE), &pa, &plen,
                     &pte) == 0)
-      plogf("NE pid=%d: leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
+      plogf("NE pid=%d: RX leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
             pte, (int)((pte & PROC_PG_NX) != 0),
             (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
     else
-      plogf("NE pid=%d: leaf pte probe failed after mprotect", h->pid);
+      plogf("NE pid=%d: RX leaf pte probe failed (page not resident)",
+            h->pid);
   }
   if (proc_write_dmap(h->pid, base + NE_CAVE_T, ne_tramp, sizeof(ne_tramp)) !=
           0 ||
@@ -7473,14 +7570,27 @@ static bool ne_install(struct mono_host *h) {
     plog("NE pid=%d: cave write failed", h->pid);
     return false;
   }
-  static const uint8_t zeros[NE_SLOTS_LEN] = {0};
-  proc_write_dmap(h->pid, base + NE_SLOTS, zeros, sizeof(zeros));
   if (!adopted) {
-    if (proc_write_dmap(h->pid, base + NE_SEAM, seam_jmp, sizeof(seam_jmp)) !=
-        0) {
-      plog("NE pid=%d: seam E9 write failed", h->pid);
-      return false;
-    }
+    /* fresh install only: the cave cannot be executing (the seam is not
+     * armed yet), so zeroing the slot block is race-free.  On adopt the
+     * prologue was restored above (no NEW entries) but an in-flight body
+     * may still be reading the slots - zeroing under it would feed it
+     * buf=0 and the header probe (cmp [buf-0xb20]) would fault in the
+     * host.  Stale counters are harmless instead: g_ne_run25/13 were
+     * just reset, and the idempotent re-patch checks the target byte
+     * before writing. */
+    static const uint8_t zeros[NE_SLOTS_LEN] = {0};
+    proc_write_dmap(h->pid, base + NE_SLOTS, zeros, sizeof(zeros));
+  }
+  /* ALWAYS write + verify the seam E9 (on adopt the prologue was just
+   * restored above; the displacement is runtime-computed, so a fresh
+   * install and a legacy re-arm take the same path) */
+  if (proc_write_dmap(h->pid, base + NE_SEAM, seam_jmp, sizeof(seam_jmp)) !=
+      0) {
+    plog("NE pid=%d: seam E9 write failed", h->pid);
+    return false;
+  }
+  {
     uint8_t chk[5];
     if (proc_read_dmap(h->pid, base + NE_SEAM, chk, sizeof(chk)) != 0 ||
         memcmp(chk, seam_jmp, sizeof(chk)) != 0) {
@@ -7493,7 +7603,7 @@ static bool ne_install(struct mono_host *h) {
   g_ne_map = base;
   g_ne_run25 = g_ne_run13 = 0;
   g_ne_probe_logged = false;
-  plog("NE pid=%d: seam armed base=0x%012llx cave=0x%012llx (%s)", h->pid,
+  plog("NE pid=%d: seam armed base=0x%012llx RX cave 0x%012llx (%s)", h->pid,
        (unsigned long long)base, (unsigned long long)(base + NE_CAVE_T),
        adopted ? "adopted" : "fresh");
   return true;
@@ -8123,9 +8233,10 @@ static void cc_hexdump_range(pid_t pid, uint64_t base, uint32_t len) {
   }
 }
 
-#define CC_TA_DUMP_OFF 0xFF000UL /* the one RW page with every block */
+#define CC_TA_DUMP_OFF 0xFF000UL /* legacy RW page: data-only after the
+                                  * RX migration (blocks, slots, diag)  */
 #define CC_TA_DUMP_LEN 0x1000UL
-#define CC_NE_DUMP_LEN 0x2C0UL /* NE_CAVE_T..NE_SLOTS+NE_SLOTS_LEN */
+#define CC_NE_DUMP_LEN 0x210UL /* NE_CAVE_T tramp 36 + body 485 = 0x209 */
 
 static void cmd_ccdump_http(int fd) {
   time_t now = time(NULL);
@@ -8168,21 +8279,30 @@ static void cmd_ccdump_http(int fd) {
           (int)h->mf_ok, (int)h->mf2_ok, (int)h->rn_ok, (int)h->rn2_ok,
           (int)h->rn5_ok, (int)h->sh_ok, (int)h->sh_armed[0],
           (int)h->sh_armed[1]);
-    /* live cave-page PTE (the lost-X verdict check): NX=1 here means the
-     * next cave fetch would SIGSEGV - the wd should have re-armed it
-     * within a tick, so a persistent NX=1 also means the wd is losing */
+    /* live RX-page PTE (the lost-X verdict check): NX=1 on the RX tail
+     * would mean the next stub/cave fetch SIGSEGVs - the wd should have
+     * re-armed it within a tick, so a persistent NX=1 also means the wd
+     * is losing (2026-11-22: exec code lives on the RX pages now, so
+     * NX=1 there is NOT expected even after a rebuild) */
     {
       uint64_t pa, plen, pte;
-      if (proc_getpte(h->pid,
-                      (uintptr_t)(h->map_ta + (MERGE_CAVE_OFF & ~0xFFFUL)),
+      if (proc_getpte(h->pid, (uintptr_t)(h->map_ta + TA_RX_CODE_PAGE),
                       &pa, &plen, &pte) == 0)
-        plogf("  cave page pte=%016" PRIx64 " NX=%d RW=%d PS=%d "
-              "wd_x=[%u %u] wd_b=%u",
+        plogf("  ta-rx page pte=%016" PRIx64 " NX=%d RW=%d PS=%d "
+              "wd_x=[%u %u %u] wd_b=%u",
               pte, (int)((pte & PROC_PG_NX) != 0),
               (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0),
-              h->wd_x_run[0], h->wd_x_run[1], h->wd_b_run);
+              h->wd_x_run[0], h->wd_x_run[1], h->wd_x_run[2], h->wd_b_run);
       else
-        plog("  cave page pte: probe failed (page not resident)");
+        plog("  ta-rx page pte: probe failed (page not resident)");
+      if (h->rn_ok &&
+          proc_getpte(h->pid,
+                      (uintptr_t)(h->map_ta + (MERGE_CAVE_OFF & ~0xFFFUL)),
+                      &pa, &plen, &pte) == 0)
+        plogf("  rn-rw page pte=%016" PRIx64 " NX=%d RW=%d PS=%d (legacy "
+              "/rnarm caves)",
+              pte, (int)((pte & PROC_PG_NX) != 0),
+              (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
     }
     plogf("  mf_cur=[%d %d %d %d %d %d %d] acc=%d acc_ptr=0x%012" PRIx64,
           h->mf_cur[0], h->mf_cur[1], h->mf_cur[2], h->mf_cur[3],
@@ -8267,12 +8387,15 @@ static void cmd_ccdump_http(int fd) {
       plogf("  ring: chain not resolved");
     }
 
-    plogf("  TA RW page (ta+0xFF000, 0x1000):");
+    plogf("  TA RW page (ta+0xFF000, 0x1000) - data-only after the RX "
+          "migration:");
     cc_hexdump_range(h->pid, h->map_ta + CC_TA_DUMP_OFF, CC_TA_DUMP_LEN);
     if (g_ne_installed && g_ne_pid == h->pid && g_ne_map) {
-      plogf("  NE caves+slots (ne=0x%012" PRIx64 " +0x94700, 0x2c0):",
+      plogf("  NE RX cave code (ne=0x%012" PRIx64 " +0x5FB40, 0x210):",
             g_ne_map);
       cc_hexdump_range(h->pid, g_ne_map + NE_CAVE_T, CC_NE_DUMP_LEN);
+      plogf("  NE slots (ne+0x%05x, 0x%x):", NE_SLOTS, NE_SLOTS_LEN);
+      cc_hexdump_range(h->pid, g_ne_map + NE_SLOTS, NE_SLOTS_LEN);
     }
   }
   pthread_mutex_unlock(&g_hosts_mtx);

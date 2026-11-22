@@ -15,7 +15,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <ps5/kernel.h>
+
 #include "ti_diag.h"
+
+/* Not in <ps5/kernel.h>; same local declaration as ti_app_installer.c. */
+int sceKernelLoadStartModule(const char *, size_t, const void *, uint32_t,
+                             void *, int *);
 
 #define TI_HOME_ROOT      "/user/home"
 #define TI_TROPHY2_SUBDIR "trophy2/nobackup"
@@ -34,6 +40,21 @@
 
 #define TI_RECORD_TAG      0x800
 #define TI_RECORD_SIZE     0x50
+
+/* Summary-side sections the console keeps in lockstep with the 0x800
+ * records (written by the parity pass, see title_summary_apply).
+ * Canonical payload sizes are enforced before any of their fields are
+ * touched - same validation the console's own writer applies. */
+#define TI_SEC_GROUPDEF    0x400  /* id, membership bitmap @+0x10 */
+#define TI_SEC_DEF         0x500  /* id, grade @+4, progress blob @+0x30 */
+#define TI_SEC_SUMMARY     0x600  /* earned bm @+0x70, ghost shadow
+                                   * @+0x170, last-unlock ts @+0x30/+0x60 */
+#define TI_SEC_GROUP       0x700  /* id, last-unlock ts @+0x10, bm @+0x30 */
+#define TI_GROUPDEF_SIZE   0x90
+#define TI_DEF_SIZE        0xC0
+#define TI_SUMMARY_SIZE    0x1F0
+#define TI_GROUP_SIZE      0xB0
+#define TI_GRADE_PLATINUM  1
 
 /* Plausible RtcTick range (us since 0001-01-01), ~years 1583..2200.
  * Anything outside is treated as no timestamp. */
@@ -305,34 +326,65 @@ title_redigest(uint8_t *buf, size_t size, size_t v0, size_t v1) {
  * absent (read mode only), -1 on any structural or digest error.
  */
 static int
-title_open(const char *path, const char *mode, ti_title_file_t *tf) {
+title_open(const char *path, const char *mode, ti_title_file_t *tf,
+           int *reason) {
   int rc = -1;
 
+  if(reason) *reason = TI_ERR_CORRUPT;
   memset(tf, 0, sizeof(*tf));
   tf->file = fopen(path, mode);
   if(!tf->file) {
     /* "rb" absent = no progress file yet; any other mode = error */
-    return (mode[0] == 'r' && mode[1] == 'b') ? 1 : -1;
+    if(mode[0] == 'r' && mode[1] == 'b') {
+      if(reason) *reason = TI_ERR_NO_FILE;
+      return 1;
+    }
+    ti_log("TRPTITLE.DAT open failed %s mode=%s errno=%d", path, mode,
+           errno);
+    if(reason) *reason = errno == ENOENT ? TI_ERR_NO_FILE : TI_ERR_IO;
+    return -1;
   }
   snprintf(tf->path, sizeof(tf->path), "%s", path);
 
-  if(fseek(tf->file, 0, SEEK_END) != 0) goto fail;
+  if(fseek(tf->file, 0, SEEK_END) != 0) {
+    ti_log("TRPTITLE.DAT seek failed %s errno=%d", path, errno);
+    if(reason) *reason = TI_ERR_IO;
+    goto fail;
+  }
   long fsize = ftell(tf->file);
-  if(fsize < 0x40 + TI_T2TD_VHDR) goto fail;
-  if(fseek(tf->file, 0, SEEK_SET) != 0) goto fail;
+  if(fsize < 0x40 + TI_T2TD_VHDR) {
+    ti_log("TRPTITLE.DAT too small %s size=%ld", path, fsize);
+    goto fail;
+  }
+  if(fseek(tf->file, 0, SEEK_SET) != 0) {
+    ti_log("TRPTITLE.DAT seek failed %s errno=%d", path, errno);
+    if(reason) *reason = TI_ERR_IO;
+    goto fail;
+  }
   tf->buf = malloc((size_t)fsize);
-  if(!tf->buf) goto fail;
-  if(fread(tf->buf, 1, (size_t)fsize, tf->file) != (size_t)fsize) goto fail;
+  if(!tf->buf) {
+    ti_log("TRPTITLE.DAT out of memory %s size=%ld", path, fsize);
+    if(reason) *reason = TI_ERR_IO;
+    goto fail;
+  }
+  if(fread(tf->buf, 1, (size_t)fsize, tf->file) != (size_t)fsize) {
+    ti_log("TRPTITLE.DAT read failed %s errno=%d", path, errno);
+    if(reason) *reason = TI_ERR_IO;
+    goto fail;
+  }
   tf->size = (size_t)fsize;
 
   const uint8_t *b = tf->buf;
   if(memcmp(b, "T2PD", 4) != 0 || memcmp(b + 0x40, "T2TD", 4) != 0 ||
      read_be32(b + 0xC) != TI_T2PD_PAGE_SIZE) {
+    ti_log("TRPTITLE.DAT bad magic or page size %s", path);
     goto fail;
   }
   uint64_t pages = read_be64(b + 0x20);
   if(pages == 0 || pages > 0x100000 ||
      tf->size != 0x40 + (size_t)pages * TI_T2PD_PAGE_SIZE) {
+    ti_log("TRPTITLE.DAT bad page geometry %s pages=%llu size=%ld", path,
+           (unsigned long long)pages, fsize);
     goto fail;
   }
   tf->pages = (uint32_t)pages;
@@ -344,21 +396,32 @@ title_open(const char *path, const char *mode, ti_title_file_t *tf) {
     uint8_t dig[32];
     ti_sha256(page, TI_T2PD_DATA_SIZE, dig);
     if(memcmp(dig, page + TI_T2PD_DATA_SIZE, 32) != 0) {
-      ti_log("TRPTITLE.DAT digest mismatch page %u %s", k, path);
+      ti_log("TRPTITLE.DAT corrupt: digest mismatch page %u %s", k, path);
       goto fail;
     }
   }
 
   /* directory (virtual stream, right after the T2TD header) */
   uint32_t count = read_be32(b + 0x48);
-  if(count > 0x10000) goto fail;
+  if(count > 0x10000) {
+    ti_log("TRPTITLE.DAT corrupt: directory count %u %s", count, path);
+    goto fail;
+  }
   uint64_t dir_end = TI_T2TD_VHDR + (uint64_t)count * TI_T2PD_ENT;
-  if(dir_end > vmax) goto fail;
+  if(dir_end > vmax) {
+    ti_log("TRPTITLE.DAT corrupt: directory exceeds data %s count=%u",
+           path, count);
+    goto fail;
+  }
 
   uint64_t v_end = dir_end;
   if(count > 0) {
     tf->ents = malloc(sizeof(ti_title_ent_t) * count);
-    if(!tf->ents) goto fail;
+    if(!tf->ents) {
+      ti_log("TRPTITLE.DAT out of memory %s entries=%u", path, count);
+      if(reason) *reason = TI_ERR_IO;
+      goto fail;
+    }
     for(uint32_t i = 0; i < count; i++) {
       uint8_t eb[TI_T2PD_ENT];
       /* a directory entry may straddle a page gap - read virtually */
@@ -372,11 +435,18 @@ title_open(const char *path, const char *mode, ti_title_file_t *tf) {
       d->off = read_be64(eb + 16);
       if(d->count) {
         uint64_t stride = 0x10 + (uint64_t)d->size + ((0u - d->size) & 15u);
-        if(stride > (uint64_t)-1 / d->count) goto fail;
+        if(stride > (uint64_t)-1 / d->count ||
+           d->off + stride * d->count < d->off ||
+           d->off + stride * d->count > vmax) {
+          ti_log("TRPTITLE.DAT corrupt: entry %u extent %s tag=%x", i,
+                 path, d->tag);
+          goto fail;
+        }
         uint64_t end = d->off + stride * d->count;
-        if(end < d->off || end > vmax) goto fail;
         if(end > v_end) v_end = end;
       } else if(d->off > vmax) {
+        ti_log("TRPTITLE.DAT corrupt: entry %u offset %s tag=%x", i, path,
+               d->tag);
         goto fail;
       }
     }
@@ -384,6 +454,9 @@ title_open(const char *path, const char *mode, ti_title_file_t *tf) {
 
   /* page count must cover the stream exactly (H = ceil(v_end/0x400)) */
   if((v_end + TI_T2PD_DATA_SIZE - 1) / TI_T2PD_DATA_SIZE != pages) {
+    ti_log("TRPTITLE.DAT corrupt: stream exceeds pages %s v_end=%llu "
+           "pages=%llu", path, (unsigned long long)v_end,
+           (unsigned long long)pages);
     goto fail;
   }
   tf->ent_count = count;
@@ -465,32 +538,329 @@ ti_npwr_valid(const char *npwr) {
   return 1;
 }
 
-int
-ti_home_root(char *out, size_t out_size) {
-  if(!out || out_size == 0) return -1;
-  out[0] = 0;
+const char *
+ti_err_str(int rc) {
+  switch(rc) {
+  case TI_ERR_NO_HOME:    return "no-home";
+  case TI_ERR_NO_FILE:    return "no-file";
+  case TI_ERR_NO_RECORDS: return "no-records";
+  case TI_ERR_CORRUPT:    return "corrupt";
+  case TI_ERR_NO_RECORD:  return "no-record";
+  case TI_ERR_STATE:      return "locked-state";
+  case TI_ERR_TS:         return "bad-ts";
+  case TI_ERR_GEOM:       return "geometry";
+  case TI_ERR_IO:         return "io";
+  default:                return "generic";
+  }
+}
 
-  DIR *dir = opendir(TI_HOME_ROOT);
-  if(!dir) return -1;
+/* ---------------- current user detection (GitHub issue #1) ----------------
+ * Trophy edits must target the user the payload runs for, not the first
+ * /user/home directory. libSceUserService (verified against the 11.20
+ * sprx export table and the 13.60 NID inventory):
+ *
+ *   sceUserServiceGetForegroundUser  nid eNb53LQJmIM  -> uint32_t *uid
+ *   sceUserServiceGetLoginUserIdList nid fPhymKNvK-A  -> uint32_t ids[4]
+ *   sceUserServiceInitialize         nid j3YMu1MVNNo  -> int *prio|NULL
+ *
+ * GetLoginUserIdList copies up to 4 u32 from an internal vector and pads
+ * empty slots with 0xffffffff; 0 = ok, 0x80960002 = not initialized,
+ * 0x80096005-family = bad args. System sprx dynsym names are NID
+ * strings, so resolution goes through kernel_dynlib_resolve (NID),
+ * not dlsym-by-name.
+ */
+#define TI_USER_SERVICE_MODULE          "libSceUserService.sprx"
+#define TI_USER_SERVICE_PATH            "/system/common/lib/libSceUserService.sprx"
+#define TI_NID_USER_SERVICE_INIT        "j3YMu1MVNNo"
+#define TI_NID_USER_SERVICE_FG_USER     "eNb53LQJmIM"
+#define TI_NID_USER_SERVICE_LOGIN_LIST  "fPhymKNvK-A"
+#define TI_USER_SERVICE_NOT_INIT        0x80960002u
+#define TI_LOGIN_ID_SLOTS               4
+#define TI_USER_ID_INVALID              0xFFFFFFFFu
 
-  struct dirent *de;
+typedef int (*ti_user_fg_fn)(uint32_t *uid);
+typedef int (*ti_user_login_list_fn)(uint32_t *ids);
+typedef int (*ti_user_init_fn)(int *prio);
+
+static pthread_mutex_t g_user_lock = PTHREAD_MUTEX_INITIALIZER;
+static ti_user_fg_fn g_user_fg;
+static ti_user_login_list_fn g_user_login_list;
+static ti_user_init_fn g_user_init;
+static int g_user_state; /* 0 = unresolved, 1 = resolved, -1 = unavailable */
+
+static void
+ti_user_resolve(void) {
+  static int logged; /* mirrors g_user_state: log only state changes */
+  uint32_t handle = 0;
+
+  pthread_mutex_lock(&g_user_lock);
+  if(g_user_state == 1) {
+    pthread_mutex_unlock(&g_user_lock);
+    return;
+  }
+
+  if(kernel_dynlib_handle(-1, TI_USER_SERVICE_MODULE, &handle) != 0) {
+    int load_rc = sceKernelLoadStartModule(TI_USER_SERVICE_PATH, 0, NULL, 0,
+                                           NULL, NULL);
+    if(load_rc > 0) handle = (uint32_t)load_rc;
+  }
+  if(handle) {
+    g_user_fg = (ti_user_fg_fn)(void *)
+        kernel_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_FG_USER);
+    g_user_login_list = (ti_user_login_list_fn)(void *)
+        kernel_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_LOGIN_LIST);
+    g_user_init = (ti_user_init_fn)(void *)
+        kernel_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_INIT);
+  }
+  g_user_state = g_user_login_list ? 1 : -1;
+  if(logged != g_user_state) {
+    ti_log("user service resolve rc=%d fg=%s list=%s init=%s",
+           g_user_state,
+           g_user_fg ? "ok" : "missing",
+           g_user_login_list ? "ok" : "missing",
+           g_user_init ? "ok" : "missing");
+    logged = g_user_state;
+  }
+  pthread_mutex_unlock(&g_user_lock);
+}
+
+/* Raw GetForegroundUser with the init-once retry. 0 = ok. */
+static int
+ti_user_fg_query(uint32_t *out) {
+  int rc;
+
+  if(!g_user_fg) return -1;
+  *out = TI_USER_ID_INVALID;
+  rc = g_user_fg(out);
+  if(rc == TI_USER_SERVICE_NOT_INIT && g_user_init) {
+    int irc = g_user_init(NULL);
+    ti_log("user service initialize rc=0x%08x (fg retry)", (unsigned)irc);
+    rc = g_user_fg(out);
+  }
+  if(rc != 0) {
+    ti_log("user service foreground user rc=0x%08x", (unsigned)rc);
+    return -1;
+  }
+  if(*out == TI_USER_ID_INVALID || *out == 0) {
+    ti_log("user service foreground user: none");
+    return -1;
+  }
+  return 0;
+}
+
+/* Raw GetLoginUserIdList with the init-once retry. 0 = ok. */
+static int
+ti_user_login_query(uint32_t ids[TI_LOGIN_ID_SLOTS], int *valid) {
+  int rc;
+
+  if(valid) *valid = 0;
+  if(!g_user_login_list) return -1;
+  for(int tries = 0; tries < 2; tries++) {
+    memset(ids, 0xff, TI_LOGIN_ID_SLOTS * sizeof(uint32_t));
+    rc = g_user_login_list(ids);
+    if(rc == 0) {
+      int n = 0;
+      for(int i = 0; i < TI_LOGIN_ID_SLOTS; i++) {
+        if(ids[i] != TI_USER_ID_INVALID && ids[i] != 0) n++;
+      }
+      if(n == 0) {
+        ti_log("user service login list: no logged-in user");
+        return -1;
+      }
+      if(valid) *valid = n;
+      return 0;
+    }
+    if(rc == TI_USER_SERVICE_NOT_INIT && g_user_init && tries == 0) {
+      int irc = g_user_init(NULL);
+      ti_log("user service initialize rc=0x%08x (list retry)", (unsigned)irc);
+      continue;
+    }
+    ti_log("user service login list rc=0x%08x", (unsigned)rc);
+    return -1;
+  }
+  return -1;
+}
+
+static int
+home_probe_trophy(const char *home) {
   char path[512];
-  int found = -1;
+  int n = snprintf(path, sizeof(path), "%s/" TI_TROPHY2_SUBDIR, home);
+  if(n < 0 || (size_t)n >= sizeof(path)) return 0;
+  DIR *probe = opendir(path);
+  if(!probe) return 0;
+  closedir(probe);
+  return 1;
+}
+
+/* Service unavailable: count /user/home/<uid> dirs that have trophy
+ * data; copy the first candidate to out. Returns 0 when >=1, -1 when 0. */
+static int
+home_scan_fallback(char *out, size_t out_size, int *matches) {
+  DIR *dir = opendir(TI_HOME_ROOT);
+  char first[256];
+  int count = 0;
+
+  if(out) out[0] = 0;
+  if(matches) *matches = 0;
+  if(!dir) {
+    ti_log("home scan failed " TI_HOME_ROOT " errno=%d", errno);
+    return -1;
+  }
+  first[0] = 0;
+  struct dirent *de;
   while((de = readdir(dir)) != NULL) {
     if(de->d_name[0] == '.') continue;
-    int n = snprintf(path, sizeof(path), TI_HOME_ROOT "/%s/" TI_TROPHY2_SUBDIR,
-                     de->d_name);
+    char path[512];
+    int n = snprintf(path, sizeof(path), TI_HOME_ROOT "/%s/"
+                     TI_TROPHY2_SUBDIR, de->d_name);
     if(n < 0 || (size_t)n >= sizeof(path)) continue;
     DIR *probe = opendir(path);
-    if(probe) {
-      closedir(probe);
-      snprintf(out, out_size, TI_HOME_ROOT "/%s", de->d_name);
-      found = 0;
-      break;
+    if(!probe) continue;
+    closedir(probe);
+    count++;
+    if(!first[0]) {
+      snprintf(first, sizeof(first), TI_HOME_ROOT "/%s", de->d_name);
     }
   }
   closedir(dir);
-  return found;
+  if(matches) *matches = count;
+  if(count == 0) return -1;
+  if(out && out_size) snprintf(out, out_size, "%s", first);
+  return 0;
+}
+
+int
+ti_home_root(char *out, size_t out_size) {
+  static char prev_source[32];
+  static uint32_t prev_uid;
+
+  if(!out || out_size == 0) return TI_ERR_GENERIC;
+  out[0] = 0;
+
+  ti_user_resolve();
+
+  /* 1) the user service is authoritative for the current account */
+  uint32_t fg = TI_USER_ID_INVALID;
+  int fg_ok = ti_user_fg_query(&fg) == 0;
+  if(fg_ok) {
+    char cand[256];
+    snprintf(cand, sizeof(cand), TI_HOME_ROOT "/%08x", fg);
+    if(home_probe_trophy(cand)) {
+      snprintf(out, out_size, "%s", cand);
+      if(prev_uid != fg || strcmp(prev_source, "user_service_foreground")) {
+        ti_log("trophy home %s source=user_service_foreground uid=%08x",
+               out, fg);
+        snprintf(prev_source, sizeof(prev_source), "user_service_foreground");
+        prev_uid = fg;
+      }
+      return 0;
+    }
+    /* the current user simply has no trophy data yet - never edit
+     * another account's directory instead */
+    ti_log("trophy home %s (uid=%08x foreground) has no " TI_TROPHY2_SUBDIR
+           " data", cand, fg);
+    return TI_ERR_NO_HOME;
+  }
+
+  /* 2) foreground query failed: first valid id of the login list */
+  uint32_t ids[TI_LOGIN_ID_SLOTS];
+  int valid = 0;
+  if(ti_user_login_query(ids, &valid) == 0) {
+    ti_log("user service login ids: %08x %08x %08x %08x", ids[0], ids[1],
+           ids[2], ids[3]);
+    for(int i = 0; i < TI_LOGIN_ID_SLOTS; i++) {
+      if(ids[i] == TI_USER_ID_INVALID || ids[i] == 0) continue;
+      char cand[256];
+      snprintf(cand, sizeof(cand), TI_HOME_ROOT "/%08x", ids[i]);
+      if(home_probe_trophy(cand)) {
+        snprintf(out, out_size, "%s", cand);
+        if(prev_uid != ids[i] ||
+           strcmp(prev_source, "user_service_login_list")) {
+          ti_log("trophy home %s source=user_service_login_list uid=%08x",
+                 out, ids[i]);
+          snprintf(prev_source, sizeof(prev_source),
+                   "user_service_login_list");
+          prev_uid = ids[i];
+        }
+        return 0;
+      }
+      /* the dir of a logged-in user is missing - try the next id only
+       * when this one has no directory at all */
+      DIR *probe = opendir(cand);
+      if(probe) {
+        closedir(probe);
+        /* dir exists but no trophy data: authoritative no-data answer */
+        ti_log("trophy home %s (uid=%08x login list) has no "
+               TI_TROPHY2_SUBDIR " data", cand, ids[i]);
+        return TI_ERR_NO_HOME;
+      }
+      ti_log("trophy home dir missing for logged-in uid=%08x (%s)", ids[i],
+             cand);
+    }
+    ti_log("trophy home: none of %d logged-in ids maps to a home dir",
+           valid);
+  }
+
+  /* 3) service answered nothing usable: directory fallback */
+  int matches = 0;
+  if(home_scan_fallback(out, out_size, &matches) != 0) {
+    ti_log("trophy home not found: no " TI_HOME_ROOT "/<uid> with "
+           TI_TROPHY2_SUBDIR);
+    return TI_ERR_NO_HOME;
+  }
+  if(matches == 1) {
+    if(strcmp(prev_source, "single_dir")) {
+      ti_log("trophy home %s source=single_dir (user service unavailable)",
+             out);
+      snprintf(prev_source, sizeof(prev_source), "single_dir");
+      prev_uid = 0;
+    }
+  } else {
+    ti_log("trophy home %s source=fallback: user service unavailable, "
+           "%d candidate home dirs - WRONG-ACCOUNT RISK", out, matches);
+    snprintf(prev_source, sizeof(prev_source), "fallback");
+    prev_uid = 0;
+  }
+  return 0;
+}
+
+int
+ti_home_diag(ti_home_diag_t *out) {
+  char home[256];
+
+  if(!out) return TI_ERR_GENERIC;
+  memset(out, 0, sizeof(*out));
+  out->source = "none";
+  out->service_state = -1;
+  out->fg_id = TI_USER_ID_INVALID;
+  memset(out->ids, 0xff, sizeof(out->ids));
+
+  ti_user_resolve();
+  out->service_state = g_user_login_list ? 1 : -1;
+
+  if(ti_user_fg_query(&out->fg_id) == 0) {
+    snprintf(home, sizeof(home), TI_HOME_ROOT "/%08x", out->fg_id);
+    if(home_probe_trophy(home)) {
+      snprintf(out->home, sizeof(out->home), "%s", home);
+      out->source = "user_service_foreground";
+      return 0;
+    }
+  }
+  if(ti_user_login_query(out->ids, &out->ids_valid) == 0) {
+    for(int i = 0; i < TI_LOGIN_ID_SLOTS; i++) {
+      if(out->ids[i] == TI_USER_ID_INVALID || out->ids[i] == 0) continue;
+      snprintf(home, sizeof(home), TI_HOME_ROOT "/%08x", out->ids[i]);
+      if(home_probe_trophy(home)) {
+        snprintf(out->home, sizeof(out->home), "%s", home);
+        out->source = "user_service_login_list";
+        return 0;
+      }
+    }
+  }
+  home_scan_fallback(out->home, sizeof(out->home), &out->matches);
+  if(out->matches <= 0) return TI_ERR_NO_HOME;
+  out->source = out->matches == 1 ? "single_dir" : "fallback";
+  return 0;
 }
 
 static void
@@ -507,8 +877,9 @@ ti_games_scan(ti_game_cb_t cb, void *arg) {
   char conf_path[512];
   int visited = 0;
 
-  if(!cb) return -1;
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
+  if(!cb) return TI_ERR_GENERIC;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
   /* primary: global config store /user/trophy2/nobackup/conf
    * (conf = per-set configuration, data = per-user progress) */
   DIR *dir = opendir(TI_GLOBAL_CONF);
@@ -554,15 +925,21 @@ ti_progress_load(const char *npwr, ti_progress_t *out) {
   char home[256];
   char path[512];
 
-  if(!npwr || !out || !ti_npwr_valid(npwr)) return -1;
+  if(!npwr || !out || !ti_npwr_valid(npwr)) return TI_ERR_GENERIC;
   memset(out, 0, sizeof(*out));
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
 
   ti_data_path(path, sizeof(path), home, npwr, TI_DATA_EXT);
   ti_title_file_t tf;
-  int rc = title_open(path, "rb", &tf);
-  if(rc == 1) return 0;  /* no progress file: game installed, no data yet */
-  if(rc != 0) return -1; /* corrupt: header, geometry or page digest */
+  int reason = TI_ERR_CORRUPT;
+  int rc = title_open(path, "rb", &tf, &reason);
+  if(rc == 1) return TI_ERR_NO_FILE; /* no progress file: no data yet */
+  if(rc != 0) {
+    ti_log("progress parse failed npwr=%s reason=%s path=%s", npwr,
+           ti_err_str(reason), path);
+    return reason;
+  }
 
   /* Record copies come from the directory: entry tag 0x800, copy ci
    * at entry.off + ci * stride (RecordWrite_impl sub_D952E0). Every
@@ -622,16 +999,288 @@ ti_progress_load(const char *npwr, ti_progress_t *out) {
   return 0;
 }
 
+/* ---------------- summary parity (console ceremony) ----------------
+ * TRPTITLE.DAT keeps earned-state summaries next to the 0x800 records
+ * and the 11.20 console updates them in lockstep on every unlock.
+ * Field map verified on organic before/after console backups
+ * (pair_analysis.py, mtime-ordered home* snapshots) and identical to
+ * what an independent reference writer produces:
+ *
+ *   0x600 summary (one record): earned bitmap @+0x70 and an OR-only
+ *        ghost shadow @+0x170 (bits of lost unlocks are never
+ *        cleared), last-unlock ts @+0x30 and @+0x60;
+ *   0x700 groups: earned bitmap @+0x30, last-unlock ts @+0x10;
+ *   0x400 group defs: membership bitmap @+0x10 (trophy -> group);
+ *   0x800: the progress blob @+0x30..0x40 of a non-platinum record is
+ *        a copy of the 0x500 def blob (the console re-syncs it on
+ *        progress changes even for earned records).
+ *
+ * Bitmap bits are LSB-first within a byte, bit number = trophy id.
+ * Derived/journal fields (summary byte +7, service ts @+0x20/+0x28,
+ * section 0x2) stay console-owned - untouched.
+ */
+
+/*
+ * First copy of `tag` in the directory. With by_id != 0 the payload
+ * id (+0x00, u32be) must equal `id`. Returns 0 and the virtual
+ * payload offset/size, -1 when the tag is absent.
+ */
+static int
+title_find_tag(ti_title_file_t *tf, uint32_t tag, int by_id, uint32_t id,
+               size_t *out_pv, uint32_t *out_psz) {
+  for(uint32_t i = 0; i < tf->ent_count; i++) {
+    const ti_title_ent_t *e = &tf->ents[i];
+    if(e->tag != tag || e->size < 4 || e->count == 0) continue;
+    size_t stride = 0x10 + (size_t)e->size + ((0u - e->size) & 15u);
+    for(uint32_t ci = 0; ci < e->count; ci++) {
+      size_t v = (size_t)e->off + (size_t)ci * stride;
+      if(v + 0x10 + e->size > tf->v_end) break;
+      if(title_vread32(tf->buf, v) != tag ||
+         title_vread32(tf->buf, v + 4) != e->size) {
+        break;
+      }
+      if(by_id && title_vread32(tf->buf, v + 0x10) != id) continue;
+      *out_pv = v + 0x10;
+      *out_psz = e->size;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+/* Bitmap bit `id` (LSB-first within a byte) at virtual offset v. */
+static int
+title_bit_get(const uint8_t *buf, size_t v, uint32_t id) {
+  uint8_t b;
+  title_vread(buf, v + (id >> 3), &b, 1);
+  return (b >> (id & 7)) & 1;
+}
+
+static void
+title_bit_set(uint8_t *buf, size_t v, uint32_t id, int on) {
+  size_t bv = v + (id >> 3);
+  uint8_t b, nb;
+  title_vread(buf, bv, &b, 1);
+  nb = on ? (uint8_t)(b | (1u << (id & 7)))
+          : (uint8_t)(b & ~(1u << (id & 7)));
+  if(nb != b) title_vwrite(buf, bv, &nb, 1);
+}
+
+/*
+ * max(ts1) over ALL earned records (zeros and out-of-range ticks
+ * ignored) - the console's "last unlock" invariant. With dv != 0 the
+ * scan is filtered to the members of one 0x400 groupdef (its
+ * membership bitmap lives at dv+0x10, payload size dsz). Used for the
+ * 0x600 summary ts @+0x30/+0x60 (dv=0) and the 0x700 per-group
+ * ts @+0x10; recomputed rather than raised so the invariant survives
+ * date edits (mass re-dating lowers the stamps; a raised value would
+ * never come back down).
+ */
+static uint64_t
+title_max_earned_ts(ti_title_file_t *tf, size_t dv, uint32_t dsz) {
+  uint64_t best = 0;
+  for(uint32_t i = 0; i < tf->ent_count; i++) {
+    const ti_title_ent_t *e = &tf->ents[i];
+    if(e->tag != TI_RECORD_TAG || e->size < 0x20 || e->count == 0) continue;
+    size_t stride = 0x10 + (size_t)e->size + ((0u - e->size) & 15u);
+    for(uint32_t ci = 0; ci < e->count; ci++) {
+      size_t v = (size_t)e->off + (size_t)ci * stride;
+      if(v + 0x10 + e->size > tf->v_end) break;
+      if(title_vread32(tf->buf, v) != e->tag ||
+         title_vread32(tf->buf, v + 4) != e->size) {
+        break;
+      }
+      size_t pv = v + 0x10;
+      uint32_t id = title_vread32(tf->buf, pv);
+      if(id >= TI_MAX_RECORDS ||
+         !(title_vread32(tf->buf, pv + 4) & 1u)) {
+        continue; /* locked records carry no stamp */
+      }
+      if(dv && (0x10 + (id >> 3) >= dsz ||
+                !title_bit_get(tf->buf, dv + 0x10, id))) {
+        continue; /* not a member of the filtered group */
+      }
+      uint8_t t[8];
+      title_vread(tf->buf, pv + 0x10, t, sizeof(t));
+      uint64_t ts = read_be64(t);
+      if(ts && tick_valid(ts) && ts > best) best = ts;
+    }
+  }
+  return best;
+}
+
+/*
+ * 0x700 record of the trophy's group: the 0x400 def whose membership
+ * bitmap holds the id names the group. Returns -1 when the trophy is
+ * groupless or the group record is missing (both are skipped). The
+ * def payload offset/size are returned for membership-filtered scans.
+ */
+static int
+title_group_of(ti_title_file_t *tf, uint32_t id, size_t *out_gv,
+               size_t *out_dv, uint32_t *out_dsz) {
+  for(uint32_t i = 0; i < tf->ent_count; i++) {
+    const ti_title_ent_t *e = &tf->ents[i];
+    if(e->tag != TI_SEC_GROUPDEF || e->size != TI_GROUPDEF_SIZE ||
+       e->count == 0) {
+      continue;
+    }
+    size_t stride = 0x10 + (size_t)e->size + ((0u - e->size) & 15u);
+    for(uint32_t ci = 0; ci < e->count; ci++) {
+      size_t v = (size_t)e->off + (size_t)ci * stride;
+      if(v + 0x10 + e->size > tf->v_end) break;
+      if(title_vread32(tf->buf, v) != e->tag ||
+         title_vread32(tf->buf, v + 4) != e->size) {
+        break;
+      }
+      size_t pv = v + 0x10;
+      if(!title_bit_get(tf->buf, pv + 0x10, id)) continue;
+      size_t gv;
+      uint32_t gsz;
+      if(title_find_tag(tf, TI_SEC_GROUP, 1,
+                        title_vread32(tf->buf, pv), &gv, &gsz) == 0 &&
+         gsz == TI_GROUP_SIZE) {
+        if(out_gv) *out_gv = gv;
+        if(out_dv) *out_dv = pv;
+        if(out_dsz) *out_dsz = e->size;
+        return 0;
+      }
+      return -1;
+    }
+  }
+  return -1;
+}
+
+/*
+ * Pre-check (summary parity canary): the earned bitmaps must agree with
+ * the record's current earned flag before anything is written. A
+ * mismatch means the file is in a state this model does not explain
+ * (or the section geometry changed) - the write is aborted loudly
+ * instead of layering new data on top. Files damaged by pre-parity
+ * tool writes fail here; restore TRPTITLE.DAT.bak to repair.
+ */
+static int
+title_summary_preflight(ti_title_file_t *tf, const ti_record_t *target) {
+  size_t sp, gv, pv = target->offset + 0x10;
+  uint32_t ssz;
+  int earned, bit;
+
+  if(title_find_tag(tf, TI_SEC_SUMMARY, 0, 0, &sp, &ssz) != 0) {
+    return 0; /* no summary section: nothing to keep in step with */
+  }
+  if(ssz != TI_SUMMARY_SIZE) {
+    ti_log("summary: unexpected payload %#x (want %#x), parity skipped",
+           ssz, TI_SUMMARY_SIZE);
+    return 0;
+  }
+  /* earned lives in the state low bit (+4, console invariant
+   * state&1 == popcount(bm)); flags (+8) carry the 0x2000 mark and
+   * must NOT be tested here. */
+  earned = (int)(title_vread32(tf->buf, pv + 4) & 1u);
+  bit = title_bit_get(tf->buf, sp + 0x70, target->id);
+  if(bit != earned) {
+    ti_log("summary pre-check: id %u earned=%d but summary bit=%d, "
+           "write aborted", target->id, earned, bit);
+    return -1;
+  }
+  if(title_group_of(tf, target->id, &gv, NULL, NULL) == 0) {
+    bit = title_bit_get(tf->buf, gv + 0x30, target->id);
+    if(bit != earned) {
+      ti_log("summary pre-check: id %u earned=%d but group bit=%d, "
+             "write aborted", target->id, earned, bit);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * Summary parity pass, run after the 0x800 payload patch: mirrors the
+ * console write ceremony for the sections the console keeps in
+ * lockstep with the records. Idempotent - OR/recompute semantics
+ * converge to the values the console itself would write.
+ */
+static void
+title_summary_apply(ti_title_file_t *tf, const ti_record_t *target,
+                    uint64_t ts_us, int clear_all) {
+  uint32_t id = target->id;
+  size_t sp, gv, dv, pv = target->offset + 0x10;
+  uint32_t ssz, dsz;
+
+  (void)ts_us; /* stamps are recomputed from the records below */
+
+  if(title_find_tag(tf, TI_SEC_SUMMARY, 0, 0, &sp, &ssz) != 0 ||
+     ssz != TI_SUMMARY_SIZE) {
+    return;
+  }
+
+  if(!clear_all) {
+    /* 0x800 progress blob <- 0x500 def (non-platinum only, same as
+     * the console; the console keeps the copy in step even for earned
+     * records, so re-copying is a no-op on healthy files). Guarded
+     * on the payload actually holding the blob: a short record must
+     * not let the copy bleed into the next record's header. */
+    if(target->size >= 0x40 &&
+       title_find_tag(tf, TI_SEC_DEF, 1, id, &dv, &dsz) == 0 &&
+       dsz == TI_DEF_SIZE &&
+       title_vread32(tf->buf, dv + 4) != TI_GRADE_PLATINUM) {
+      uint8_t blob[16];
+      title_vread(tf->buf, dv + 0x30, blob, sizeof(blob));
+      title_vwrite(tf->buf, pv + 0x30, blob, sizeof(blob));
+      title_redigest(tf->buf, tf->size, pv + 0x30, pv + 0x40);
+    }
+  }
+
+  /* 0x600: earned bitmap; the ghost shadow only ever gains bits. */
+  title_bit_set(tf->buf, sp + 0x70, id, !clear_all);
+  title_redigest(tf->buf, tf->size, sp + 0x70 + (id >> 3),
+                 sp + 0x71 + (id >> 3));
+  if(!clear_all) {
+    title_bit_set(tf->buf, sp + 0x170, id, 1);
+    title_redigest(tf->buf, tf->size, sp + 0x170 + (id >> 3),
+                   sp + 0x171 + (id >> 3));
+    /* last-unlock stamps: the console keeps them at the max earned
+     * ts1 (zeros ignored) - recompute over all records, so the
+     * invariant survives date edits (mass re-dating lowers the stamps
+     * exactly this way). */
+    uint64_t sm_ts = title_max_earned_ts(tf, 0, 0);
+    if(sm_ts) {
+      title_vwrite64(tf->buf, sp + 0x30, sm_ts);
+      title_vwrite64(tf->buf, sp + 0x60, sm_ts);
+      title_redigest(tf->buf, tf->size, sp + 0x30, sp + 0x38);
+      title_redigest(tf->buf, tf->size, sp + 0x60, sp + 0x68);
+    }
+  }
+
+  /* 0x700: group bitmap + group last-unlock stamp. */
+  if(title_group_of(tf, id, &gv, &dv, &dsz) == 0) {
+    title_bit_set(tf->buf, gv + 0x30, id, !clear_all);
+    title_redigest(tf->buf, tf->size, gv + 0x30 + (id >> 3),
+                   gv + 0x31 + (id >> 3));
+    if(!clear_all) {
+      uint64_t g_ts = title_max_earned_ts(tf, dv, dsz);
+      if(g_ts) {
+        title_vwrite64(tf->buf, gv + 0x10, g_ts);
+        title_redigest(tf->buf, tf->size, gv + 0x10, gv + 0x18);
+      }
+    }
+  }
+}
+
 /*
  * Core record patcher (buffer-based). The caller holds g_ti_file_lock
  * and `tf` is a fully verified TRPTITLE.DAT. Rewrites the fields this
  * tool owns and leaves the rest of the record untouched:
  *   update (unlock/edit): {id, state, flags, 0@+0xC, ts@+0x10,
- *     0@+0x18 (ts2), ts@+0x20 (zone copy of ts1), 0@+0x28}; the
- *     receipt block +0x30..end is preserved (PSN sync bookkeeping
- *     maintained by ShellCore);
+ *     0@+0x18 (ts2), ts@+0x20 (zone copy of ts1), 0@+0x28}; beyond
+ *     +0x30 the progress blob is synced from the 0x500 def by the
+ *     parity pass below;
  *   clear (lock): {id, 0, 0, ...} - mirrors np_trophy ClearTrophy,
  *     which zeroes the payload except the id.
+ * After the record patch the summary parity pass runs (preflight
+ * canary first, then the 0x600/0x700/bitmaps/blob updates): the
+ * console keeps those sections in lockstep with the records, and
+ * stale summaries are why the system UI showed wrong unlocked
+ * counts after tool writes.
  * The SHA-256 digest of every page touched by the patch is
  * recomputed - the console verifies page digests on open
  * (sub_AADF30) and rejects the file with 2153105681 otherwise.
@@ -643,11 +1292,30 @@ title_patch_record(ti_title_file_t *tf, const ti_record_t *target,
   size_t psz = target->size;
   size_t pv = target->offset + 0x10; /* payload, virtual */
 
-  if(psz < 0x20 || target->offset + 0x10 + psz > tf->v_end) return -1;
-  if(!clear_all && psz < 0x30) return -1; /* fields would not fit */
+  if(psz < 0x20 || target->offset + 0x10 + psz > tf->v_end) {
+    ti_log("patch id=%u rejected: payload 0x%zx exceeds v_end 0x%llx",
+           target->id, target->offset + 0x10 + psz,
+           (unsigned long long)tf->v_end);
+    return TI_ERR_GEOM;
+  }
+  if(!clear_all && psz < 0x30) {
+    /* fields would not fit */
+    ti_log("patch id=%u rejected: payload 0x%zx too small", target->id,
+           psz);
+    return TI_ERR_GEOM;
+  }
 
   /* the record must still be the one scanned by ti_progress_load() */
-  if(title_vread32(tf->buf, pv) != target->id) return -1;
+  if(title_vread32(tf->buf, pv) != target->id) {
+    ti_log("patch id=%u rejected: record id changed under us", target->id);
+    return TI_ERR_GEOM;
+  }
+
+  /* the summary canary must see the pre-patch record state */
+  if(title_summary_preflight(tf, target) != 0) {
+    ti_log("patch id=%u rejected: summary preflight", target->id);
+    return TI_ERR_GEOM;
+  }
 
   size_t v0, v1;
   if(clear_all) {
@@ -666,6 +1334,7 @@ title_patch_record(ti_title_file_t *tf, const ti_record_t *target,
     v1 = pv + 0x30;
   }
   title_redigest(tf->buf, tf->size, v0, v1);
+  title_summary_apply(tf, target, ts_us, clear_all);
   return 0;
 }
 
@@ -698,13 +1367,16 @@ ti_record_write(const char *npwr, int trophy_id, uint32_t state,
   char home[256];
   char path[512];
   ti_progress_t progress;
-  int rc = -1;
+  int rc = TI_ERR_GENERIC;
 
   if(!ti_npwr_valid(npwr) || trophy_id < 0 || trophy_id >= TI_MAX_RECORDS) {
-    return -1;
+    return TI_ERR_GENERIC;
   }
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
-  if(ti_progress_load(npwr, &progress) != 0 || !progress.ok) return -1;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
+  int prc = ti_progress_load(npwr, &progress);
+  if(prc != 0) return prc;
+  if(!progress.ok) return TI_ERR_NO_RECORDS;
 
   const ti_record_t *target = NULL;
   for(int i = 0; i < progress.record_count; i++) {
@@ -713,24 +1385,35 @@ ti_record_write(const char *npwr, int trophy_id, uint32_t state,
       break;
     }
   }
-  if(!target) return -1;
+  if(!target) {
+    ti_log("write target missing npwr=%s id=%d records=%d", npwr,
+           trophy_id, progress.record_count);
+    return TI_ERR_NO_RECORD;
+  }
 
   ti_data_path(path, sizeof(path), home, npwr, TI_DATA_EXT);
 
   pthread_mutex_lock(&g_ti_file_lock);
   ensure_backup_once(path);
   ti_title_file_t tf;
-  if(title_open(path, "r+b", &tf) != 0) {
+  int reason = TI_ERR_CORRUPT;
+  if(title_open(path, "r+b", &tf, &reason) != 0) {
     pthread_mutex_unlock(&g_ti_file_lock);
-    ti_log("record open failed npwr=%s id=%d errno=%d", npwr, trophy_id,
-           errno);
-    return -1;
+    ti_log("record open failed npwr=%s id=%d reason=%s errno=%d", npwr,
+           trophy_id, ti_err_str(reason), errno);
+    return reason;
   }
-  if(title_patch_record(&tf, target, state, flags, ts_us, clear_all) == 0 &&
-     title_flush(&tf) == 0) {
+  int prc2 = title_patch_record(&tf, target, state, flags, ts_us,
+                                clear_all);
+  if(prc2 == 0 && title_flush(&tf) == 0) {
     rc = 0;
+  } else if(prc2 != 0) {
+    rc = prc2;
+    ti_log("record patch failed npwr=%s id=%d reason=%s", npwr, trophy_id,
+           ti_err_str(prc2));
   } else {
-    ti_log("record write failed npwr=%s id=%d errno=%d", npwr, trophy_id,
+    rc = TI_ERR_IO;
+    ti_log("record flush failed npwr=%s id=%d errno=%d", npwr, trophy_id,
            errno);
   }
   title_close(&tf);
@@ -751,10 +1434,17 @@ ti_record_unlock_ts(const char *npwr, int trophy_id, uint64_t ts_us) {
   ti_progress_t progress;
 
   if(!ti_npwr_valid(npwr) || trophy_id < 0 || trophy_id >= TI_MAX_RECORDS) {
-    return -1;
+    return TI_ERR_GENERIC;
   }
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
-  if(ti_progress_load(npwr, &progress) != 0 || !progress.ok) return -1;
+  if(ts_us != 0 && !tick_valid(ts_us)) {
+    ti_log("unlock rejected: bad ts id=%d npwr=%s", trophy_id, npwr);
+    return TI_ERR_TS;
+  }
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
+  int prc = ti_progress_load(npwr, &progress);
+  if(prc != 0) return prc;
+  if(!progress.ok) return TI_ERR_NO_RECORDS;
 
   const ti_record_t *target = NULL;
   for(int i = 0; i < progress.record_count; i++) {
@@ -763,12 +1453,14 @@ ti_record_unlock_ts(const char *npwr, int trophy_id, uint64_t ts_us) {
       break;
     }
   }
-  if(!target) return -1;
+  if(!target) {
+    ti_log("unlock target missing npwr=%s id=%d records=%d", npwr,
+           trophy_id, progress.record_count);
+    return TI_ERR_NO_RECORD;
+  }
 
   if(ts_us == 0) {
     ts_us = ti_rtc_now();
-  } else if(!tick_valid(ts_us)) {
-    return -1; /* garbage timestamps must never reach the file */
   }
   return ti_record_write(npwr, trophy_id, TI_STATE_UNLOCKED,
                          unlock_flags_for(target), ts_us, 0);
@@ -780,10 +1472,13 @@ ti_record_edit_ts(const char *npwr, int trophy_id, uint64_t ts_us) {
   ti_progress_t progress;
 
   if(!ti_npwr_valid(npwr) || trophy_id < 0 || trophy_id >= TI_MAX_RECORDS) {
-    return -1;
+    return TI_ERR_GENERIC;
   }
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
-  if(ti_progress_load(npwr, &progress) != 0 || !progress.ok) return -1;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
+  int prc = ti_progress_load(npwr, &progress);
+  if(prc != 0) return prc;
+  if(!progress.ok) return TI_ERR_NO_RECORDS;
 
   const ti_record_t *target = NULL;
   for(int i = 0; i < progress.record_count; i++) {
@@ -792,9 +1487,19 @@ ti_record_edit_ts(const char *npwr, int trophy_id, uint64_t ts_us) {
       break;
     }
   }
-  if(!target) return -1;
-  if(target->state == TI_STATE_LOCKED) return -1; /* nothing to edit */
-  if(ts_us == 0 || !tick_valid(ts_us)) return -1; /* explicit valid date */
+  if(!target) {
+    ti_log("edit target missing npwr=%s id=%d records=%d", npwr, trophy_id,
+           progress.record_count);
+    return TI_ERR_NO_RECORD;
+  }
+  if(target->state == TI_STATE_LOCKED) {
+    ti_log("edit rejected: locked record npwr=%s id=%d", npwr, trophy_id);
+    return TI_ERR_STATE;
+  }
+  if(ts_us == 0 || !tick_valid(ts_us)) {
+    ti_log("edit rejected: bad ts id=%d npwr=%s", trophy_id, npwr);
+    return TI_ERR_TS; /* explicit valid date */
+  }
 
   return ti_record_write(npwr, trophy_id, target->state, target->flags,
                          ts_us, 0);
@@ -806,10 +1511,13 @@ ti_record_set_state(const char *npwr, int trophy_id, int unlock) {
   ti_progress_t progress;
 
   if(!ti_npwr_valid(npwr) || trophy_id < 0 || trophy_id >= TI_MAX_RECORDS) {
-    return -1;
+    return TI_ERR_GENERIC;
   }
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
-  if(ti_progress_load(npwr, &progress) != 0 || !progress.ok) return -1;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
+  int prc = ti_progress_load(npwr, &progress);
+  if(prc != 0) return prc;
+  if(!progress.ok) return TI_ERR_NO_RECORDS;
 
   const ti_record_t *target = NULL;
   for(int i = 0; i < progress.record_count; i++) {
@@ -818,7 +1526,11 @@ ti_record_set_state(const char *npwr, int trophy_id, int unlock) {
       break;
     }
   }
-  if(!target) return -1;
+  if(!target) {
+    ti_log("set-state target missing npwr=%s id=%d records=%d", npwr,
+           trophy_id, progress.record_count);
+    return TI_ERR_NO_RECORD;
+  }
   if(!unlock && target->state == TI_STATE_LOCKED) return 0;
   if(unlock && target->state != TI_STATE_LOCKED) return 0;
 
@@ -843,7 +1555,7 @@ ti_record_lock(const char *npwr, int trophy_id) {
  * Batch unlock/lock in one pass: progress is loaded once, the file is
  * re-verified in one buffer, every matching record is patched and all
  * touched page digests are recomputed, followed by a single write and
- * fsync. Returns the number of updated records or -1.
+ * fsync. Returns the number of updated records or a TI_ERR_* code.
  */
 static int
 ti_set_all(const char *npwr, int unlock) {
@@ -852,9 +1564,12 @@ ti_set_all(const char *npwr, int unlock) {
   ti_progress_t progress;
   int changed = 0;
 
-  if(!ti_npwr_valid(npwr)) return -1;
-  if(ti_home_root(home, sizeof(home)) != 0) return -1;
-  if(ti_progress_load(npwr, &progress) != 0 || !progress.ok) return -1;
+  if(!ti_npwr_valid(npwr)) return TI_ERR_GENERIC;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
+  int prc = ti_progress_load(npwr, &progress);
+  if(prc != 0) return prc;
+  if(!progress.ok) return TI_ERR_NO_RECORDS;
 
   ti_data_path(path, sizeof(path), home, npwr, TI_DATA_EXT);
   uint64_t ts = unlock ? ti_rtc_now() : 0;
@@ -862,28 +1577,34 @@ ti_set_all(const char *npwr, int unlock) {
   pthread_mutex_lock(&g_ti_file_lock);
   ensure_backup_once(path);
   ti_title_file_t tf;
-  if(title_open(path, "r+b", &tf) != 0) {
+  int reason = TI_ERR_CORRUPT;
+  if(title_open(path, "r+b", &tf, &reason) != 0) {
     pthread_mutex_unlock(&g_ti_file_lock);
-    ti_log("batch open failed npwr=%s errno=%d", npwr, errno);
-    return -1;
+    ti_log("batch open failed npwr=%s reason=%s errno=%d", npwr,
+           ti_err_str(reason), errno);
+    return reason;
   }
   for(int i = 0; i < progress.record_count; i++) {
     const ti_record_t *r = &progress.records[i];
     if(unlock ? (r->state != TI_STATE_LOCKED) : (r->state == TI_STATE_LOCKED)) {
       continue;
     }
-    if(title_patch_record(&tf, r,
-                          unlock ? TI_STATE_UNLOCKED : TI_STATE_LOCKED,
-                          unlock ? unlock_flags_for(r) : 0u,
-                          ts, unlock ? 0 : 1) == 0) {
+    int prc2 = title_patch_record(&tf, r,
+                                  unlock ? TI_STATE_UNLOCKED : TI_STATE_LOCKED,
+                                  unlock ? unlock_flags_for(r) : 0u,
+                                  ts, unlock ? 0 : 1);
+    if(prc2 == 0) {
       changed++;
     } else {
-      ti_log("batch %s failed npwr=%s id=%u",
-             unlock ? "unlock" : "lock", npwr, r->id);
+      ti_log("batch %s failed npwr=%s id=%u reason=%s",
+             unlock ? "unlock" : "lock", npwr, r->id, ti_err_str(prc2));
     }
   }
   if(changed > 0) {
-    if(title_flush(&tf) != 0) changed = -1;
+    if(title_flush(&tf) != 0) {
+      changed = TI_ERR_IO;
+      ti_log("batch flush failed npwr=%s errno=%d", npwr, errno);
+    }
   }
   title_close(&tf);
   pthread_mutex_unlock(&g_ti_file_lock);
@@ -917,19 +1638,27 @@ ti_unlock_batch_ts(const char *npwr, const ti_unlock_req_t *reqs, int nreqs,
   int added = 0;
 
   if(out_added) *out_added = 0;
-  if(!npwr || !reqs || nreqs <= 0 || nreqs > TI_MAX_RECORDS) return -1;
-  if(!ti_npwr_valid(npwr) || ti_home_root(home, sizeof(home)) != 0) return -1;
-  if(ti_progress_load(npwr, &progress) != 0 || !progress.ok) return -1;
+  if(!npwr || !reqs || nreqs <= 0 || nreqs > TI_MAX_RECORDS) {
+    return TI_ERR_GENERIC;
+  }
+  if(!ti_npwr_valid(npwr)) return TI_ERR_GENERIC;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
+  int prc = ti_progress_load(npwr, &progress);
+  if(prc != 0) return prc;
+  if(!progress.ok) return TI_ERR_NO_RECORDS;
 
   ti_data_path(path, sizeof(path), home, npwr, TI_DATA_EXT);
   ensure_backup_once(path);
 
   pthread_mutex_lock(&g_ti_file_lock);
   ti_title_file_t tf;
-  if(title_open(path, "r+b", &tf) != 0) {
+  int reason = TI_ERR_CORRUPT;
+  if(title_open(path, "r+b", &tf, &reason) != 0) {
     pthread_mutex_unlock(&g_ti_file_lock);
-    ti_log("batch unlock open failed npwr=%s errno=%d", npwr, errno);
-    return -1;
+    ti_log("batch unlock open failed npwr=%s reason=%s errno=%d", npwr,
+           ti_err_str(reason), errno);
+    return reason;
   }
   for(int j = 0; j < nreqs; j++) {
     if(reqs[j].id < 0 || reqs[j].id >= TI_MAX_RECORDS) continue;
@@ -947,19 +1676,24 @@ ti_unlock_batch_ts(const char *npwr, const ti_unlock_req_t *reqs, int nreqs,
       }
     }
     if(!target || target->state != TI_STATE_LOCKED) continue;
-    if(title_patch_record(&tf, target, TI_STATE_UNLOCKED,
-                          unlock_flags_for(target), ts, 0) == 0) {
+    int prc2 = title_patch_record(&tf, target, TI_STATE_UNLOCKED,
+                                  unlock_flags_for(target), ts, 0);
+    if(prc2 == 0) {
       added++;
     } else {
-      ti_log("batch unlock patch failed npwr=%s id=%d", npwr, reqs[j].id);
+      ti_log("batch unlock patch failed npwr=%s id=%d reason=%s", npwr,
+             reqs[j].id, ti_err_str(prc2));
     }
   }
   if(added > 0) {
-    if(title_flush(&tf) != 0) added = -1; /* nothing durable was written */
+    if(title_flush(&tf) != 0) {
+      added = TI_ERR_IO; /* nothing durable was written */
+      ti_log("batch unlock flush failed npwr=%s errno=%d", npwr, errno);
+    }
   }
   title_close(&tf);
   pthread_mutex_unlock(&g_ti_file_lock);
-  if(added < 0) return -1;
+  if(added < 0) return added;
   if(out_added) *out_added = added;
   return 0;
 }
@@ -999,10 +1733,22 @@ ti_backup(const char *npwr) {
   char home[256];
   char src[512];
   char dst[512];
-  if(!ti_npwr_valid(npwr) || ti_home_root(home, sizeof(home)) != 0) return -1;
+  struct stat sb;
+
+  if(!ti_npwr_valid(npwr)) return TI_ERR_GENERIC;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
   ti_data_path(src, sizeof(src), home, npwr, TI_DATA_EXT);
   ti_data_path(dst, sizeof(dst), home, npwr, TI_BACKUP_EXT);
-  return copy_file(src, dst);
+  if(stat(src, &sb) != 0) {
+    ti_log("backup source missing %s errno=%d", src, errno);
+    return errno == ENOENT ? TI_ERR_NO_FILE : TI_ERR_IO;
+  }
+  if(copy_file(src, dst) != 0) {
+    ti_log("backup copy failed %s -> %s errno=%d", src, dst, errno);
+    return TI_ERR_IO;
+  }
+  return 0;
 }
 
 int
@@ -1010,10 +1756,22 @@ ti_restore(const char *npwr) {
   char home[256];
   char src[512];
   char dst[512];
-  if(!ti_npwr_valid(npwr) || ti_home_root(home, sizeof(home)) != 0) return -1;
+  struct stat sb;
+
+  if(!ti_npwr_valid(npwr)) return TI_ERR_GENERIC;
+  int hrc = ti_home_root(home, sizeof(home));
+  if(hrc != 0) return hrc;
   ti_data_path(src, sizeof(src), home, npwr, TI_BACKUP_EXT);
   ti_data_path(dst, sizeof(dst), home, npwr, TI_DATA_EXT);
-  return copy_file(src, dst);
+  if(stat(src, &sb) != 0) {
+    ti_log("restore source missing %s errno=%d", src, errno);
+    return errno == ENOENT ? TI_ERR_NO_FILE : TI_ERR_IO;
+  }
+  if(copy_file(src, dst) != 0) {
+    ti_log("restore copy failed %s -> %s errno=%d", src, dst, errno);
+    return TI_ERR_IO;
+  }
+  return 0;
 }
 
 /*

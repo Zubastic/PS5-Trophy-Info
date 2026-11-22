@@ -16,7 +16,7 @@ BIN := trophy-info.elf
 BIN_AUTO := trophy-info-auto.elf
 # single-release convention (2026-11-19): everything is squashed into
 # v1.0.0 - the version is pinned, not derived from git describe
-BUILD_VERSION ?= 1.0.0
+BUILD_VERSION ?= 1.0.1
 
 C_SRCS := src/ti_main.c
 C_SRCS += src/ti_websrv.c

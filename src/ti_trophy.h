@@ -55,6 +55,20 @@
  *   The console reader (ReadTrophyRecord sub_D9D840) consumes only
  *   the first 0x20 payload bytes; the zone is sync-layer bookkeeping.
  *
+ *   Alongside the records the file keeps earned-state summaries that
+ *   the console rewrites in lockstep on every unlock (the parity pass
+ *   in ti_trophy.c mirrors this; verified against organic 11.20
+ *   before/after backups and an independent reference writer):
+ *     0x600 summary, one record: earned bitmap @+0x70, OR-only ghost
+ *          shadow @+0x170, last-unlock ts @+0x30 and @+0x60;
+ *     0x700 per group: last-unlock ts @+0x10, earned bitmap @+0x30;
+ *     0x400 group defs: membership bitmap @+0x10 (trophy -> group);
+ *     0x500 defs: grade @+4, progress blob @+0x30..0x40 copied into
+ *          the record blob of non-platinum trophies.
+ *   Bitmap bits are LSB-first within a byte, bit number = trophy id.
+ *   Stale summaries are why the system UI showed wrong per-game
+ *   unlocked counts after tool writes.
+ *
  * Empirical state/flags over 3732 dump records: locked 0/0 (1369),
  * unlocked-no-ts 0x10/0 (20), unlocked 0x11/0x2000 (303 with tick,
  * 110 with ts=0 on broken-SRTC consoles, plus 1930 in other dumps).
@@ -82,6 +96,38 @@
 
 /* Offset between the Unix epoch and 0001-01-01 in seconds. */
 #define TI_RTC_EPOCH_OFFSET_SECONDS 62135596800ULL
+
+/*
+ * Failure reasons returned by the ti_trophy APIs. 0 = success, positive
+ * counts (games/records changed) = success, negative = the reason:
+ *
+ *   TI_ERR_NO_HOME    no /user/home/<uid> with trophy data for the
+ *                     current user (or UserService is unavailable and
+ *                     no home dir qualifies)
+ *   TI_ERR_NO_FILE    TRPTITLE.DAT does not exist (game has no trophy
+ *                     data yet)
+ *   TI_ERR_NO_RECORDS file exists but contains no trophy records
+ *   TI_ERR_CORRUPT    magic/page geometry/digest verification failed
+ *   TI_ERR_NO_RECORD  the requested trophy id is not in the file
+ *   TI_ERR_STATE      operation not valid for the record state (editing
+ *                     a locked trophy)
+ *   TI_ERR_TS         invalid timestamp value (would corrupt the file)
+ *   TI_ERR_GEOM       record layout/summary canary rejected the patch
+ *   TI_ERR_IO         fopen/read/write/rename failed (see errno log)
+ */
+#define TI_ERR_GENERIC    -1
+#define TI_ERR_NO_HOME    -2
+#define TI_ERR_NO_FILE    -3
+#define TI_ERR_NO_RECORDS -4
+#define TI_ERR_CORRUPT    -5
+#define TI_ERR_NO_RECORD  -6
+#define TI_ERR_STATE      -7
+#define TI_ERR_TS         -8
+#define TI_ERR_GEOM       -9
+#define TI_ERR_IO         -10
+
+/* Short symbolic name of a failure reason, for logs ("no-file", ...). */
+const char *ti_err_str(int rc);
 
 typedef struct ti_record {
   uint32_t id;
@@ -115,10 +161,32 @@ typedef struct ti_ucp {
 } ti_ucp_t;
 
 /*
- * Resolve the trophy home root: the first directory under /user/home
- * that contains trophy2/nobackup. Returns 0 on success.
+ * Resolve the trophy home root for the CURRENT user (GitHub issue #1):
+ * 1. libSceUserService GetForegroundUser / GetLoginUserIdList -> the
+ *    logged-in user id(s); "/user/home/<uid>" (uid formatted %08x) is
+ *    used when the directory exists. The user service answer is
+ *    authoritative: no fallback to another account's directory.
+ * 2. Service unavailable: if exactly one /user/home dir has
+ *    trophy2/nobackup, it is used (single_dir).
+ * 3. Several candidate dirs: the first one, with a loud log
+ *    (wrong-account risk).
+ * Returns 0 and fills out, or TI_ERR_NO_HOME when nothing qualifies.
  */
 int ti_home_root(char *out, size_t out_size);
+
+/* Home selection diagnostics for /api/ti/debug-home. */
+typedef struct ti_home_diag {
+  char        home[256]; /* selected home dir or "" */
+  const char *source;    /* "user_service_foreground" |
+                          * "user_service_login_list" | "single_dir" |
+                          * "fallback" | "none" */
+  int         service_state;   /* -1 unavailable, 1 resolved */
+  uint32_t    fg_id;           /* GetForegroundUser result, 0xffffffff none */
+  uint32_t    ids[4];          /* GetLoginUserIdList raw slots */
+  int         ids_valid;       /* slots != 0xffffffff */
+  int         matches;         /* fallback candidate dir count */
+} ti_home_diag_t;
+int ti_home_diag(ti_home_diag_t *out);
 
 /* Current time as an RtcTick (us since 0001-01-01). */
 uint64_t ti_rtc_now(void);
@@ -135,8 +203,10 @@ int ti_games_scan(ti_game_cb_t cb, void *arg);
 
 /*
  * Parse TRPTITLE.DAT progress for one game (page/digest-verified).
- * Missing file -> 0 with ok=0; corrupt file (bad header or digest)
- * -> -1.
+ * Missing file -> TI_ERR_NO_FILE (out is zeroed, ok=0); corrupt file
+ * (bad header or digest) -> TI_ERR_CORRUPT; no trophy data home ->
+ * TI_ERR_NO_HOME. 0 = parsed (ok may still be 0 when the file holds no
+ * trophy records).
  */
 int ti_progress_load(const char *npwr, ti_progress_t *out);
 
@@ -173,7 +243,8 @@ typedef struct ti_unlock_req {
  * Unlock several locked records in ONE load/patch/flush cycle (a
  * single write of the file). Records already unlocked or absent are
  * skipped. Returns 0 and stores the number of newly unlocked records
- * in *out_added; -1 on errors (on a failed write nothing is changed).
+ * in *out_added; a negative TI_ERR_* code on errors (on a failed write
+ * nothing is changed).
  */
 int ti_unlock_batch_ts(const char *npwr, const ti_unlock_req_t *reqs,
                        int nreqs, int *out_added);

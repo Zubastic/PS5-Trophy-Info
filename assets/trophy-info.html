@@ -428,6 +428,15 @@ html:not(.theme-light) .modal-head{background:rgba(31,34,34,.76);
 /* NPWR card (opens on launcher click): big cover + description */
 #npwr-modal .modal{width:min(920px,100%)}
 #dlg-backdrop .modal{width:min(920px,100%)}
+/* ---------- risk disclaimer ---------- */
+.risk-head{display:flex;gap:12px;align-items:flex-start}
+.risk-badge{flex:0 0 auto;display:grid;place-items:center;width:44px;height:44px;
+  border-radius:14px;color:var(--danger);background:rgba(216,76,91,.12)}
+.risk-badge svg{width:24px;height:24px;stroke:currentColor;stroke-width:2;
+  fill:none;stroke-linecap:round;stroke-linejoin:round}
+.risk-list{margin:12px 0 0;padding-left:20px;display:grid;gap:8px;
+  font-size:15px}
+.risk-list li::marker{color:var(--danger)}
 .npwr-cover{display:grid;place-items:center;padding:10px 0 2px}
 .npwr-cover img{width:320px;height:320px;max-width:70%;object-fit:cover;
   border-radius:26px;background:var(--thumb-bg);
@@ -811,6 +820,30 @@ html:not(.theme-light) .terminated-icon{color:#fff7f8;
     </div>
   </div>
 </div>
+<!-- risk disclaimer: shown until acknowledged; the acknowledgment is
+     stored in a cookie (ti_risk_ack) and the dialog does not appear
+     again afterwards (no close icon, no backdrop-click dismiss) -->
+<div class="modal-backdrop hidden" id="risk-modal">
+  <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="risk-title">
+    <div class="modal-head">
+      <div class="modal-title" id="risk-title"></div>
+    </div>
+    <div class="modal-body">
+      <div class="risk-head">
+        <span class="risk-badge" id="risk-badge" aria-hidden="true"></span>
+        <p id="risk-intro" style="color:var(--muted)"></p>
+      </div>
+      <ul class="risk-list">
+        <li id="risk-p1"></li>
+        <li id="risk-p2"></li>
+        <li id="risk-p3"></li>
+      </ul>
+      <div class="modal-actions">
+        <button id="risk-accept" class="btn primary"></button>
+      </div>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 <div class="language-menu-layer hidden" id="lang-menu-layer">
   <div class="language-menu" id="lang-menu" role="menu"></div>
@@ -876,6 +909,12 @@ const I18N = {
   setTileLang:"English-only tile title",
   setTileLangOk:"Tile language saved",
   setTileLangRe:"Tile reinstalled with the new title",
+  riskTitle:"Warning",
+  riskIntro:"Trophy editing writes trophy data on this console directly.",
+  riskP1:"Any trophy editing is at your own risk.",
+  riskP2:"Backups are required: a .bak copy is created automatically before the first change; refresh it any time with the Backup button.",
+  riskP3:"A damaged trophy file may be impossible to repair and can break trophy sync for that game.",
+  riskAccept:"I understand",
  unknown:"Unknown trophy"},
 "ru-RU":{unlock:"Получить",ui:"Русский",games:"Игры",refresh:"Обновить",search:"Поиск...",
  all:"Все",unlocked:"Получены",locked:"Заблокированы",progress:"Прогресс",
@@ -933,6 +972,12 @@ const I18N = {
   setTileLang:"Название плитки только на английском",
   setTileLangOk:"Язык плитки сохранён",
   setTileLangRe:"Плитка переустановлена с новым названием",
+  riskTitle:"Предупреждение",
+  riskIntro:"Редактирование трофеев напрямую изменяет данные игр на этой консоли.",
+  riskP1:"Любое редактирование трофеев — на ваш страх и риск.",
+  riskP2:"Обязательно делайте бэкапы: .bak-копия создаётся автоматически перед первым изменением, обновить её можно кнопкой «Бэкап».",
+  riskP3:"Повреждённый файл трофеев не всегда можно восстановить — синхронизация трофеев игры может быть нарушена.",
+  riskAccept:"Понимаю, продолжить",
  unknown:"Неизвестный трофей"},
 "de-DE":{unlock:"Freischalten",ui:"Deutsch",games:"Spiele",refresh:"Aktualisieren",search:"Suchen...",
  all:"Alle",unlocked:"Freigeschaltet",locked:"Gesperrt",progress:"Fortschritt",
@@ -964,6 +1009,12 @@ const I18N = {
  ps4EditDate:"Freischaltdatum ändern",ps4DeleteUnlock:"Freischaltung löschen",
  ps4EditOk:"Aktualisiert",
  jsonView:"JSON ansehen",copy:"Kopieren",copied:"Kopiert",jsonExport:"JSON exportieren",jsonImport:"JSON importieren",jsonInvalid:"Ungültige JSON-Datei",jsonImported:"JSON geladen",ps4Update:"Aktualisieren",noDate:"kein Datum gesetzt",setVersion:"Set-Version",trophiesLabel:"Trophäen",trophyGroups:"DLC-Gruppen",
+  riskTitle:"Warnung",
+  riskIntro:"Das Bearbeiten von Trophäen schreibt Trophäendaten direkt auf dieser Konsole.",
+  riskP1:"Jede Trophäenbearbeitung erfolgt auf eigene Gefahr.",
+  riskP2:"Sicherungen sind Pflicht: Vor der ersten Änderung wird automatisch eine .bak-Kopie erstellt; über die Schaltfläche „Sicherung“ jederzeit erneuerbar.",
+  riskP3:"Eine beschädigte Trophäendatei ist unter Umständen nicht reparierbar und kann die Trophäen-Synchronisation des Spiels stören.",
+  riskAccept:"Ich verstehe",
  unknown:"Unbekannte Trophäe",
  baseGame:"Hauptspiel"},
 "fr-FR":{unlock:"Débloquer",ui:"Français",games:"Jeux",refresh:"Actualiser",search:"Rechercher...",
@@ -996,6 +1047,12 @@ const I18N = {
  ps4EditDate:"Changer la date de déblocage",ps4DeleteUnlock:"Supprimer le déblocage",
  ps4EditOk:"Mis à jour",
  jsonView:"Voir le JSON",copy:"Copier",copied:"Copié",jsonExport:"Exporter le JSON",jsonImport:"Importer le JSON",jsonInvalid:"Fichier JSON invalide",jsonImported:"JSON chargé",ps4Update:"Mettre à jour",noDate:"date non définie",setVersion:"Version du set",trophiesLabel:"Trophées",trophyGroups:"Groupes DLC",
+  riskTitle:"Avertissement",
+  riskIntro:"La modification des trophées écrit les données de trophées directement sur cette console.",
+  riskP1:"Toute modification de trophées est à vos propres risques.",
+  riskP2:"Les sauvegardes sont obligatoires : une copie .bak est créée automatiquement avant la première modification ; actualisable à tout moment via le bouton Sauvegarde.",
+  riskP3:"Un fichier de trophées endommagé peut être irréparable et casser la synchronisation des trophées du jeu.",
+  riskAccept:"Je comprends",
  unknown:"Trophée inconnu",
  baseGame:"Jeu de base"},
 "it-IT":{unlock:"Sblocca",ui:"Italiano",games:"Giochi",refresh:"Aggiorna",search:"Cerca...",
@@ -1029,6 +1086,12 @@ const I18N = {
  ps4EditDate:"Cambia data di sblocco",ps4DeleteUnlock:"Elimina sblocco",
  ps4EditOk:"Aggiornato",
  jsonView:"Vedi JSON",copy:"Copia",copied:"Copiato",jsonExport:"Esporta JSON",jsonImport:"Importa JSON",jsonInvalid:"File JSON non valido",jsonImported:"JSON caricato",ps4Update:"Aggiorna",noDate:"nessuna data",setVersion:"Versione del set",trophiesLabel:"Trofei",trophyGroups:"Gruppi DLC",
+  riskTitle:"Avviso",
+  riskIntro:"La modifica dei trofei scrive i dati dei trofei direttamente su questa console.",
+  riskP1:"Qualsiasi modifica dei trofei è a tuo rischio.",
+  riskP2:"Il backup è obbligatorio: una copia .bak viene creata automaticamente prima della prima modifica; aggiornabile in qualsiasi momento con il pulsante Backup.",
+  riskP3:"Un file dei trofei danneggiato potrebbe non essere riparabile e rompere la sincronizzazione dei trofei del gioco.",
+  riskAccept:"Ho capito",
  unknown:"Trofeo sconosciuto"},
 "es-ES":{unlock:"Desbloquear",ui:"Español",games:"Juegos",refresh:"Actualizar",search:"Buscar...",
  all:"Todos",unlocked:"Desbloqueados",locked:"Bloqueados",progress:"Progreso",
@@ -1061,6 +1124,12 @@ const I18N = {
  ps4EditDate:"Cambiar fecha de desbloqueo",ps4DeleteUnlock:"Eliminar desbloqueo",
  ps4EditOk:"Actualizado",
  jsonView:"Ver JSON",copy:"Copiar",copied:"Copiado",jsonExport:"Exportar JSON",jsonImport:"Importar JSON",jsonInvalid:"Archivo JSON no válido",jsonImported:"JSON cargado",ps4Update:"Actualizar",noDate:"sin fecha",setVersion:"Versión del set",trophiesLabel:"Trofeos",trophyGroups:"Grupos DLC",
+  riskTitle:"Aviso",
+  riskIntro:"Editar trofeos escribe datos de trofeos directamente en esta consola.",
+  riskP1:"Cualquier edición de trofeos es bajo tu propio riesgo.",
+  riskP2:"Las copias de seguridad son obligatorias: se crea una copia .bak automáticamente antes del primer cambio; puedes actualizarla con el botón Copia.",
+  riskP3:"Un archivo de trofeos dañado puede ser irreparable y romper la sincronización de trofeos del juego.",
+  riskAccept:"Entiendo",
  unknown:"Trofeo desconocido"},
 "ar-AE":{unlock:"فتح",ui:"العربية",games:"الألعاب",refresh:"تحديث",search:"بحث...",
  all:"الكل",unlocked:"مفتوحة",locked:"مغلقة",progress:"التقدم",
@@ -1093,6 +1162,12 @@ const I18N = {
  ps4EditDate:"تغيير تاريخ الفتح",ps4DeleteUnlock:"حذف الفتح",
  ps4EditOk:"تم التحديث",
  jsonView:"عرض JSON",copy:"نسخ",copied:"تم النسخ",jsonExport:"تصدير JSON",jsonImport:"استيراد JSON",jsonInvalid:"ملف JSON غير صالح",jsonImported:"تم تحميل JSON",ps4Update:"تحديث",noDate:"بدون تاريخ",setVersion:"إصدار المجموعة",trophiesLabel:"الجوائز",trophyGroups:"مجموعات DLC",
+  riskTitle:"تحذير",
+  riskIntro:"تعديل الجوائز يكتب بيانات الجوائز مباشرة على هذه الوحدة.",
+  riskP1:"أي تعديل على الجوائز يكون على مسؤوليتك الخاصة.",
+  riskP2:"النسخ الاحتياطية مطلوبة: تُنشأ نسخة .bak تلقائيًا قبل أول تعديل، ويمكن تحديثها في أي وقت بزر النسخة الاحتياطية.",
+  riskP3:"ملف الجوائز التالف قد يستحيل إصلاحه وقد يعطل مزامنة جوائز اللعبة.",
+  riskAccept:"أفهم",
  unknown:"جائزة غير معروفة"},
 "zh-Hans":{ui:"简体中文",games:"游戏",refresh:"刷新",search:"搜索...",
  all:"全部",unlocked:"已解锁",locked:"未解锁",progress:"进度",
@@ -1125,6 +1200,12 @@ const I18N = {
  ps4EditDate:"更改解锁日期",ps4DeleteUnlock:"删除解锁记录",
  ps4EditOk:"已更新",
  jsonView:"查看 JSON",copy:"复制",copied:"已复制",jsonExport:"导出 JSON",jsonImport:"导入 JSON",jsonInvalid:"JSON 文件无效",jsonImported:"JSON 已加载",ps4Update:"更新",noDate:"未设置日期",setVersion:"奖杯集版本",trophiesLabel:"奖杯",trophyGroups:"DLC 分组",
+  riskTitle:"警告",
+  riskIntro:"编辑奖杯会直接写入这台主机的奖杯数据。",
+  riskP1:"任何奖杯编辑的风险由用户自行承担。",
+  riskP2:"必须创建备份：首次修改前会自动生成 .bak 备份，可随时用「备份」按钮刷新。",
+  riskP3:"损坏的奖杯文件可能无法修复，并可能破坏该游戏的奖杯同步。",
+  riskAccept:"我已了解",
  unknown:"未知奖杯"}
 };
 /* ==================== profile (fake engine) i18n ==================== */
@@ -1284,7 +1365,8 @@ const ICONS = {
  code:'<path d="m8 8-4 4 4 4"/><path d="m16 8 4 4-4 4"/>',
  copy:'<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
   close:'<path d="M18 6 6 18"/><path d="M6 6l12 12"/>',
-  gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
+  gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  warn:'<path d="M10.3 4.2 2.6 18a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/>'
 };
 function iconSvg(name){
   return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]||""}</svg>`;
@@ -1393,6 +1475,17 @@ function terminateProgram(){
 /* ---------- settings (launcher tile + .bak cleanup) ---------- */
 function settingsIsOpen(){ return !$("settings-modal").classList.contains("hidden"); }
 function closeSettings(){ $("settings-modal").classList.add("hidden"); }
+/* ---------- risk disclaimer (until acknowledged) ---------- */
+/* Acknowledgment-only: no close icon, backdrop clicks and Escape are
+ * ignored - the warning is dismissed exclusively via the button.
+ * The acknowledgment is stored in a cookie (ti_risk_ack), so the
+ * dialog does not come back on later loads. */
+function riskIsOpen(){ return !$("risk-modal").classList.contains("hidden"); }
+function closeRisk(){
+  setCookie("ti_risk_ack", "1", 365);
+  $("risk-modal").classList.add("hidden");
+}
+$("risk-accept").onclick = closeRisk;
 function setBakLine(n, bytes){
   $("set-bak-state").textContent = n ?
     T("setBakFound").replace("{n}", n)
@@ -1630,6 +1723,13 @@ function applyI18n(){
   $("set-title").textContent = T("settings");
   $("set-close").title = T("close");
   $("set-close").innerHTML = iconSvg("close");
+  $("risk-title").textContent = T("riskTitle");
+  $("risk-badge").innerHTML = iconSvg("warn");
+  $("risk-intro").textContent = T("riskIntro");
+  $("risk-p1").textContent = T("riskP1");
+  $("risk-p2").textContent = T("riskP2");
+  $("risk-p3").textContent = T("riskP3");
+  $("risk-accept").textContent = T("riskAccept");
   $("set-tile-label").textContent = T("setTile");
   $("set-bak-clean").textContent = T("setBakClean");
   $("btn-terminate").title = T("exitConfirm") || "Exit";
@@ -3132,6 +3232,7 @@ $("lang-menu-layer").addEventListener("click", e => {
 });
 document.addEventListener("keydown", e => {
   if(e.key !== "Escape") return;
+  if(riskIsOpen()) return; /* the disclaimer must be acknowledged */
   if(langMenuIsOpen()) closeLangMenu();
   else if(settingsIsOpen()) closeSettings();
   else if(dlgIsOpen()) closeDlg({ok:false});
@@ -3159,6 +3260,12 @@ viewGrouping = getCookie("ti_grouping") === "grouped" ? "grouped" : "flat";
 viewLayout = getCookie("ti_layout") === "rows" ? "rows" : "tiles";
 applyViewPrefs();
 applyI18n();
+/* the risk disclaimer opens before everything else and stays until
+ * acknowledged; applyI18n() above has already filled its texts.
+ * The ti_risk_ack cookie suppresses it on later loads. */
+if(getCookie("ti_risk_ack") !== "1"){
+  $("risk-modal").classList.remove("hidden");
+}
 /* fill version from /api/status, then load games */
 (async () => {
   try{

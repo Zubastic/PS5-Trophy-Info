@@ -63,13 +63,24 @@
  *         mov eax,[r15+30h]; mov [r12+30h],eax; jmp 0x34878
  * r15 = T2 record only on the success path; the bool-check jz (0x347E4)
  * enters at 0x34878 and bypasses the seam, so a failed query never
- * copies garbage.  Cave lives in the RW PT_LOAD linker padding
- * (zero-filled at load, nothing there), page made RWX via
- * kernel_mprotect (v3 blob precedent).  Value source: the cached T2
- * UserRecord fields - faked by the v5-b cache ticker (slots 0..2).  */
+ * copies garbage.  Cave CODE lives in the RX tail of the .text mapping
+ * (2026-11-22 rebuild-proof X verdict: executable bytes must sit in
+ * already-executable mappings - the vm_map entry prot R|X survives
+ * mapping rebuilds, while the arm-time kernel_mprotect X on an RW
+ * padding page lives ONLY in the leaf PTE and is lost on every rebuild;
+ * the first fetch then faults at cave+0 = both SceShellUI SIGSEGVs).
+ * The fake DATA block stays on the RW page (entry prot R|W survives
+ * rebuilds by itself); the cave reads it rip-relative (disp32 holds).
+ * Value source: the cached T2 UserRecord fields - faked by the v5-b
+ * cache ticker (slots 0..2).  */
 #define RVA_UR_LOCALQ_LASTSTORE  0x34873UL /* mov [r12+0x24],eax (5B seam) */
 #define RVA_UR_LOCALQ_MERGE_END  0x34878UL /* box alloc = cave return addr */
-#define MERGE_CAVE_OFF           0xFFC00UL /* RW PT_LOAD padding tail      */
+#define MF_CAVE_CODE_OFF         0x75E00UL /* .text tail 0x75CFE..0x76000:
+                                              * merge cave, 165B used       */
+/* RETIRED RW-page cave address (pre-2026-11-22 payloads): kept ONLY so
+ * mf_install can adopt a seam left by an older engine run on a live
+ * host (payload updated without a ShellUI restart). */
+#define MERGE_CAVE_OFF           0xFFC00UL
 /* 5 displaced + 3x19 (lvl/prog/tier: load-fake/test/jne/copy/store)
  * + 4x19 (counts: SAME shape - v2 runtime lesson 2026-11-12: the "leave
  *   the T1+T2 sum" arm summed the T1 record's REF fields whenever the
@@ -248,8 +259,13 @@
  * drives both caves. */
 #define RVA_UR1_SEAM             0x3EFEDUL /* mov [rax+24h],ecx (3B)   */
 #define RVA_UR1_RET              0x3EFF3UL /* mov r15,rax done; next   */
-#define UR1_CAVE_OFF             0xFFD00UL /* same RW page as the merge
-                                             cave, past its 149 bytes */
+#define UR1_CAVE_CODE_OFF        0x75EB0UL /* RX tail: single-tier cave,
+                                              * 85B (same .text tail as the
+                                              * merge cave)              */
+#define UR1_CAVE_OFF             0xFFD00UL /* RETIRED RW-page cave: kept
+                                              * only for legacy-seam adopt
+                                              * (plus 0xFFCFF = the stale
+                                              * 1.0.5 off-by-one seam)   */
 #define UR1_CAVE_LEN             85
 
 /* ---- cave #3: RN GetUserRecord catch hijack ------------------------ */
@@ -388,20 +404,29 @@
 #define TA_THUNK_SIG_TR          {0xB8, 0xFB, 0x86, 0x00, 0x00}
 #define TA_TEXT_LO               0x000D0UL  /* .text: plausible-body guard  */
 #define TA_TEXT_HI               0x75C40UL
-/* SH block + stubs live in the free gap between the RN5 cave (ends
- * 0xFFAA0) and the merge cave (0xFFC00), on the SAME RW page the cave
- * installs already mprotect RWX (mf precedent).  Block 0x60 @0xFFAA0,
- * UR stub 0x78 @0xFFB00 (115B emitted = 78 + 37 real-capture), TR stub
- * 0x70 @0xFFB78 (99B emitted - needs room for the klass!=0 gate and the
- * rax guards), real-UR scratch 28B @0xFFBE0, capture flag u32 @0xFFBFC;
- * everything ends exactly at 0xFFC00, clear of the merge cave. */
+/* SH block: DATA stays in the free gap between the RN5 slots (ends
+ * 0xFFAA0) and the retired caves (0xFFC00) on the RW page; the stub
+ * CODE moved into the RX tail of the .text mapping (2026-11-22
+ * rebuild-proof X migration, see the merge-cave note above - the RW
+ * page lost its kernel_mprotect X on every mapping rebuild and the
+ * first stub fetch faulted = the SceShellUI SIGSEGVs).  The stubs
+ * reach the data block rip-relative (disp32, both module-relative).
+ * Block 0x60 @0xFFAA0, real-UR scratch 28B @0xFFBE0, capture flag
+ * u32 @0xFFBFC; UR stub 115B @0x75D00, TR stub 99B @0x75D80. */
 #define SH_BLK_OFF               0xFFAA0UL
-#define SH_UR_OFF                0xFFB00UL  /* UserRecord stub (115B/0x78)  */
-#define SH_TR_OFF                0xFFB78UL  /* TitleRecord stub (99B/0x70)  */
 #define SH_REAL_UR               0xFFBE0UL  /* 28B: real +0x18..+0x33 captured
-                                             * by the UR stub before the fake
-                                             * rep movsb (payload reads)     */
+                                               * by the UR stub before the fake
+                                               * rep movsb (payload reads)     */
 #define SH_CAP_UR                0xFFBFCUL  /* u32: capture flag 0/1         */
+/* stub CODE (RX .text tail 0x75CFE..0x76000, page 0x75000) */
+#define TA_RX_CODE_PAGE          0x75000UL  /* wd watch page                */
+#define SH_UR_CODE_OFF           0x75D00UL  /* UserRecord stub (115B)       */
+#define SH_TR_CODE_OFF           0x75D80UL  /* TitleRecord stub (99B)       */
+/* RETIRED RW-page stub addresses (pre-2026-11-22 payloads): kept ONLY
+ * so sh_try_locked can adopt a slot redirect left by an older engine
+ * run on a live host and re-point it at the RX-tail stub. */
+#define SH_UR_OFF                0xFFB00UL
+#define SH_TR_OFF                0xFFB78UL
 #define SH_EN_UR                 (SH_BLK_OFF + 0x00) /* u32: UR fake enable */
 #define SH_EN_TR                 (SH_BLK_OFF + 0x04) /* u32: TR fake enable */
 #define SH_KLS_TR                (SH_BLK_OFF + 0x08) /* u64: expected TitleRecord

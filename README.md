@@ -260,7 +260,7 @@ trophy-info-auto.elf
 Assets are compiled into the binary at build time (`gen-asset-module.py`),
 and the injected worker is built and embedded automatically
 (`gen-blob-module.py`) - editing the HTML needs no manual regeneration.
-`./build.sh` runs the same build with `BUILD_VERSION=1.0.0`.
+`./build.sh` runs the same build with `BUILD_VERSION=1.0.1`.
 
 Generated build outputs are intentionally ignored by git:
 
@@ -321,7 +321,7 @@ http://<PS5_IP>:5911/
 | POST | `/api/ti/ps4/import?path=&npwr=&keepTs=1` | apply |
 | GET/POST | `/api/control/shutdown[?removeTile=1]` | stop the tool |
 
-More about the formats: `docs/PS4_IMPORT.md`, `docs/PHU_ANALYSIS.md`.
+More about the formats: `docs/PS4_IMPORT.md`.
 
 ## Notes
 

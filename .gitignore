@@ -7,3 +7,5 @@ img/*
 !img/screenshot.png
 trophy-info.elf
 trophy-info-auto.elf
+docs/PLAN.md
+docs/PHU_ANALYSIS.md

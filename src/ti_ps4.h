@@ -19,7 +19,7 @@
  *       the same epoch used by PS5 v2 records).
  *
  * Verified against 16 real PS4 export sets: state==0x100 <=> ts!=0 held
- * for 100% of records. See docs/PHU_ANALYSIS.md section 5.
+ * for 100% of records.
  */
 #pragma once
 

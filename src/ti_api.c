@@ -98,6 +98,62 @@ ti_write_blocked(const http_request_t *req) {
   return 1;
 }
 
+/* Map a TI_ERR_* code from the ti_trophy core to a distinct HTTP status
+ * and message, log the reason and send the response. `op` names the
+ * failing operation ("unlock", "edit", "lock", "backup", ...). */
+static int
+api_send_ti_error(const http_request_t *req, int rc, const char *op) {
+  int status;
+  const char *msg;
+
+  switch(rc) {
+  case TI_ERR_NO_HOME:
+    status = 404;
+    msg = "trophy home not found (no trophy data for the current user)";
+    break;
+  case TI_ERR_NO_FILE:
+    status = 404;
+    msg = "TRPTITLE.DAT not found (game has no trophy data yet)";
+    break;
+  case TI_ERR_NO_RECORDS:
+    status = 404;
+    msg = "TRPTITLE.DAT has no trophy records";
+    break;
+  case TI_ERR_CORRUPT:
+    status = 422;
+    msg = "TRPTITLE.DAT corrupt (page digest or geometry check failed)";
+    break;
+  case TI_ERR_NO_RECORD:
+    status = 404;
+    msg = "trophy record missing";
+    break;
+  case TI_ERR_STATE:
+    status = 409;
+    msg = "trophy record is locked";
+    break;
+  case TI_ERR_TS:
+    status = 400;
+    msg = "invalid timestamp";
+    break;
+  case TI_ERR_GEOM:
+    status = 500;
+    msg = "record layout rejected (file changed during operation?)";
+    break;
+  case TI_ERR_IO:
+    status = 500;
+    msg = "trophy file I/O error";
+    break;
+  default:
+    status = 500;
+    msg = "operation failed";
+    break;
+  }
+  char body[192];
+  snprintf(body, sizeof(body), "%s: %s (rc=%d)", op, msg, rc);
+  ti_log("api %s rc=%d (%s)", op, rc, ti_err_str(rc));
+  return websrv_send_error_json(req->fd, status, body);
+}
+
 /* Growable text buffer for JSON responses. */
 typedef struct strbuf {
   char  *data;
@@ -248,7 +304,7 @@ games_request(const http_request_t *req) {
   strbuf_append_str(&sb, "]}");
   if(rc < 0) {
     free(sb.data);
-    return websrv_send_error_json(req->fd, 500, "trophy home not found");
+    return api_send_ti_error(req, rc, "games scan");
   }
   int out = websrv_send(req->fd, 200, "application/json", sb.data, sb.len);
   free(sb.data);
@@ -264,8 +320,10 @@ game_request(const http_request_t *req) {
   }
 
   ti_progress_t progress;
-  if(ti_progress_load(npwr, &progress) != 0) {
-    return websrv_send_error_json(req->fd, 500, "progress parse failed");
+  int prc = ti_progress_load(npwr, &progress);
+  /* no file / no records still renders an empty game page */
+  if(prc != 0 && prc != TI_ERR_NO_FILE && prc != TI_ERR_NO_RECORDS) {
+    return api_send_ti_error(req, prc, "game progress");
   }
 
   strbuf_t sb;
@@ -541,7 +599,7 @@ unlock_request(const http_request_t *req) {
     }
     int changed = ti_unlock_all(npwr);
     if(changed < 0) {
-      return websrv_send_error_json(req->fd, 500, "unlock-all failed");
+      return api_send_ti_error(req, changed, "unlock-all");
     }
     char body[128];
     int n = snprintf(body, sizeof(body),
@@ -550,9 +608,9 @@ unlock_request(const http_request_t *req) {
     return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
   }
 
-  if(ti_record_unlock_ts(npwr, trophy_id, ts_us) != 0) {
-    return websrv_send_error_json(req->fd, 500,
-                                  "unlock failed (record missing or read-only)");
+  int urc = ti_record_unlock_ts(npwr, trophy_id, ts_us);
+  if(urc != 0) {
+    return api_send_ti_error(req, urc, "unlock");
   }
   char body[128];
   int n = snprintf(body, sizeof(body),
@@ -583,9 +641,9 @@ edit_request(const http_request_t *req) {
     return websrv_send_error_json(req->fd, 400, "ts required");
   }
   if(ti_write_blocked(req)) return 409;
-  if(ti_record_edit_ts(npwr, trophy_id, ts_us) != 0) {
-    return websrv_send_error_json(req->fd, 500,
-                                  "edit failed (locked or read-only record)");
+  int erc = ti_record_edit_ts(npwr, trophy_id, ts_us);
+  if(erc != 0) {
+    return api_send_ti_error(req, erc, "edit");
   }
   char body[128];
   int n = snprintf(body, sizeof(body), "{\"ok\":true,\"id\":%d,\"edited\":true}",
@@ -612,7 +670,7 @@ lock_request(const http_request_t *req) {
   if(all) {
     int changed = ti_lock_all(npwr);
     if(changed < 0) {
-      return websrv_send_error_json(req->fd, 500, "lock-all failed");
+      return api_send_ti_error(req, changed, "lock-all");
     }
     char body[128];
     int n = snprintf(body, sizeof(body), "{\"ok\":true,\"changed\":%d}",
@@ -620,9 +678,9 @@ lock_request(const http_request_t *req) {
     return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
   }
 
-  if(ti_record_lock(npwr, trophy_id) != 0) {
-    return websrv_send_error_json(req->fd, 500,
-                                  "lock failed (record missing or read-only)");
+  int lrc = ti_record_lock(npwr, trophy_id);
+  if(lrc != 0) {
+    return api_send_ti_error(req, lrc, "lock");
   }
   char body[96];
   int n = snprintf(body, sizeof(body),
@@ -637,9 +695,9 @@ backup_request(const http_request_t *req) {
      !ti_npwr_valid(npwr)) {
     return websrv_send_error_json(req->fd, 400, "bad npwr");
   }
-  if(ti_backup(npwr) != 0) {
-    return websrv_send_error_json(req->fd, 500,
-                                  "backup failed (no progress file?)");
+  int brc = ti_backup(npwr);
+  if(brc != 0) {
+    return api_send_ti_error(req, brc, "backup");
   }
   return websrv_send(req->fd, 200, "application/json",
                      "{\"ok\":true,\"backup\":true}", 24);
@@ -786,7 +844,11 @@ ps4_import_common(const http_request_t *req, int apply) {
   }
 
   ti_progress_t target;
-  if(ti_progress_load(npwr, &target) != 0 || !target.ok) {
+  int trc = ti_progress_load(npwr, &target);
+  if(trc != 0 && trc != TI_ERR_NO_FILE && trc != TI_ERR_NO_RECORDS) {
+    return api_send_ti_error(req, trc, "import target");
+  }
+  if(!target.ok) {
     return websrv_send_error_json(req->fd, 404,
                                   "target game has no progress file");
   }
@@ -859,8 +921,9 @@ restore_request(const http_request_t *req) {
     return websrv_send_error_json(req->fd, 400, "bad npwr");
   }
   if(ti_write_blocked(req)) return 409;
-  if(ti_restore(npwr) != 0) {
-    return websrv_send_error_json(req->fd, 500, "restore failed (no .bak)");
+  int rrc = ti_restore(npwr);
+  if(rrc != 0) {
+    return api_send_ti_error(req, rrc, "restore");
   }
   return websrv_send(req->fd, 200, "application/json",
                      "{\"ok\":true,\"restored\":true}", 26);
@@ -929,6 +992,25 @@ debug_home_request(const http_request_t *req) {
     first = 0;
   }
   closedir(dir);
+  /* current-user detection diagnostics (GitHub issue #1): what the
+   * user service reports and which home the payload picks */
+  ti_home_diag_t diag;
+  int drc = ti_home_diag(&diag);
+  char dhead[384];
+  snprintf(dhead, sizeof(dhead),
+           ",\"userService\":{\"resolved\":%s,\"fg\":\"%08x\","
+           "\"ids\":[\"%08x\",\"%08x\",\"%08x\",\"%08x\"],\"idsValid\":%d,"
+           "\"home\":",
+           diag.service_state == 1 ? "true" : "false", diag.fg_id,
+           diag.ids[0], diag.ids[1], diag.ids[2], diag.ids[3],
+           diag.ids_valid);
+  strbuf_append_str(&sb, dhead);
+  strbuf_append_json_str(&sb, diag.home);
+  strbuf_append_str(&sb, ",\"source\":");
+  strbuf_append_json_str(&sb, diag.source);
+  snprintf(dhead, sizeof(dhead), ",\"matches\":%d,\"rc\":%d}",
+           diag.matches, drc);
+  strbuf_append_str(&sb, dhead);
   /* global config path (no uid) — where per-set conf may live instead */
   const char *gconf = "no";
   DIR *g = opendir("/user/trophy2/nobackup/conf");

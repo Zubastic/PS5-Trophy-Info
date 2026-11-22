@@ -1,9 +1,123 @@
 # Changelog
 
+## 1.0.1 - 2026-11-22
+
+### Fixed
+
+- **Wrong-account trophy edits (GitHub issue #1)**: `ti_home_root()`
+  no longer returns the first `/user/home/<uid>` with trophy data. It
+  now asks libSceUserService for the user the payload session belongs
+  to, in this order:
+  1. `sceUserServiceGetForegroundUser` (NID `eNb53LQJmIM`) - the
+     active UI session user; `/user/home/<uid>` (uid as `%08x`) is
+     used when the directory exists. The service answer is
+     authoritative: if the current user's directory has no
+     `trophy2/nobackup`, the payload reports "no trophy data"
+     instead of editing another account's directory.
+  2. `sceUserServiceGetLoginUserIdList` (NID `fPhymKNvK-A`,
+     `uint32_t ids[4]`, empty slots `0xffffffff` - verified by
+     disassembling the 11.20 sprx export: vector copy + 0xffffffff
+     padding, rc 0 ok / 0x80960002 not-initialized) - first valid id
+     whose home dir exists.
+  3. Service unavailable: exactly one home dir with trophy data ->
+     used (`source=single_dir`); several candidates -> first one with
+     a loud `WRONG-ACCOUNT RISK` log (`source=fallback`).
+  Resolution is by NID via `kernel_dynlib_resolve` (system sprx
+  dynsym names are NID strings); `sceUserServiceInitialize`
+  (NID `j3YMu1MVNNo`, NULL param = default prio 700) is called and
+  the query retried once when the service reports 0x80960002.
+  Selection is logged on change:
+  `trophy home /user/home/<uid> source=... uid=<uid>`.
+- `GET /api/ti/debug-home` now reports the detection state:
+  `userService: {resolved, fg, ids[4], idsValid, home, source,
+  matches, rc}` - this is the evidence an issue #1 reporter needs
+  (what the service sees vs which home the payload picked).
+
+### Added
+
+- **Risk disclaimer modal** in the web UI (`assets/trophy-info.html`):
+  shown before anything else until acknowledged with a button (no
+  close icon; backdrop clicks and Escape are ignored). The
+  acknowledgment is stored in a cookie (`ti_risk_ack`, one year), so
+  the dialog does not appear again after it was accepted once. Text:
+  any trophy editing is at your own risk, backups are
+  required (a .bak copy is created automatically before the first
+  change and can be refreshed with the Backup button), a damaged
+  trophy file may be impossible to repair. Localized in all eight UI
+  languages (en, ru, de, fr, it, es, ar, zh).
+- **Per-reason error codes** (`TI_ERR_*` in ti_trophy.h):
+  `NO_HOME -2, NO_FILE -3, NO_RECORDS -4, CORRUPT -5, NO_RECORD -6,
+  STATE -7, TS -8, GEOM -9, IO -10` + `ti_err_str()` for logs.
+  All ti_trophy APIs (progress load, unlock/edit/lock, all/batch,
+  backup/restore) now return the reason instead of a bare -1.
+- **Per-reason logging at the rejection point**: title_open logs the
+  exact structural failure (too small / bad magic / page geometry /
+  digest page N / directory / stream-vs-pages), ti_progress_load
+  logs npwr+reason+path, patch failures log which check rejected
+  (payload extent / id changed under us / summary preflight), write
+  paths log open/patch/flush separately with errno.
+- **Distinct HTTP status per reason** (`api_send_ti_error` in
+  ti_api.c): no-home/no-file/no-records/record-missing -> 404,
+  corrupt -> 422, locked state -> 409, bad ts -> 400, geometry/io ->
+  500; message includes the operation and rc. `/api/ti/game` keeps
+  rendering an empty game page for no-file/no-records (hasData
+  false) and only fails hard on corrupt (422) / no-home (404).
+  Unlock/edit/lock/backup/restore/import-target all map their
+  reason; the old single "record missing or read-only" 500 is gone.
+- **Parity summary writer for TRPTITLE.DAT** (`src/ti_trophy.c`) - the
+  system UI now recounts per-game unlocked totals after tool
+  unlocks/edits. Reference: the console's own write ceremony (organic
+  home* backup deltas, `pair_analysis.py`), cross-checked one-to-one
+  against an independent reference writer - two independent
+  sources, one semantics. Every `title_patch_record` call now runs:
+  - **Canary (preflight, before any mutation)** - the summary bitmap
+    bit (0x600 @+0x70) AND the group bitmap bit (0x700 @+0x30) must
+    match the record's `state&1`; mismatch aborts the write with a
+    log line. Files already damaged by the pre-parity writer (earned
+    records without bitmap bits) will abort by design - restore
+    `TRPTITLE.DAT.bak` to repair them.
+  - **Apply (after the 0x800 payload patch)** - 0x600: OR the id into
+    bm@+0x70, and into the OR-only ghost shadow bm@+0x170 on earn
+    (ghost bits are never cleared, console parity); 0x700: group
+    bitmap OR + per-group stamp; 0x800 progress blob @+0x30..0x40
+    copied from the 0x500 def for non-platinum records only.
+  - **Last-unlock stamps recomputed, not raised** - summary
+    ts@+0x30/+0x60 and group ts@+0x10 are recomputed as max(ts1) over
+    ALL earned records (zeros and out-of-range ticks ignored), the
+    console invariant "ts = max over earned". Raise-only would break
+    it on date edits: the Ragnarok before/after pair lowers the stamps
+    on mass re-dating (2075-SRTC -> real dates) exactly this way.
+  - **Earned platinum shape 0x11/0x2000** (state/flags) - console
+    parity (NPWR20188/53259, 100% sets), deliberately NOT the
+    legacy 0x01/0x0 quirk; the console accepts both shapes.
+  - All three write paths (single unlock/edit, `ti_set_all`,
+    `ti_unlock_batch_ts`) go through `title_patch_record`, so the
+    parity pass covers them automatically; every touched range is
+    re-digested (`title_redigest`).
+  - Intentionally NOT written (the console refreshes them on its own
+    writes; a reference writer skips them too, and the console accepts
+    its files):
+    journal 0x2, 0x600 service ts @+0x20/+0x28 and derived byte+7,
+    static sections 0x400/0x500.
+- **Reference pair check** (local tooling) - byte-level
+  validation of the writer logic against reference before/after pairs
+  (`1\`): Sackboy NPWR19950 (0->24) reproduces the AFTER file
+  byte-for-byte on all writer-owned fields; Ragnarok NPWR22392
+  (12->48, 12 existing-date updates) matches except the single
+  documented platinum-shape EXPECTED-DEVIATION above (flagged in the
+  audit output, not counted as a diff).
+
+### Changed
+
+- Internal tool codenames removed from code comments and docs
+  (`src/ti_trophy.c`, `src/ti_trophy.h`, `src/ti_ps4.h`,
+  `src/ti_fake_mono.c`, `CHANGELOG.md`, `docs/PLAN.md`); references
+  now say "reference writer" / "console-verified" instead.
+
 ## 1.0.0 - 2026-11-19
 
 First release.  The whole 2026-11-13..11-19 development is squashed into
-this single version - per convention there are no intermediate releases.
+this single version.
 
 ### Added
 
@@ -111,4 +225,4 @@ this single version - per convention there are no intermediate releases.
 - Console is offline (PSN never reachable, fw 11.20, never updated): all
   feature/config state is local; diagnostics assume no server.
 - Builds are user-driven (Linux VM, `./build.sh`); `BUILD_VERSION` is
-  pinned to 1.0.0 (single-release convention).
+  pinned to the release being built (1.0.1).
