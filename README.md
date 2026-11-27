@@ -59,8 +59,9 @@ stays untouched.
 - Large readable UI (1.5x fonts, 44px buttons/search/tabs), light and dark
   themes, 24 PS5 languages plus RTL with automatic language detection.
   Language and theme are remembered.
-- Installs a home-screen launcher tile (PSTI50001) and exposes a shutdown
-  API.
+- Installs a home-screen launcher tile (PSTI50001; the settings dialog
+  picks the section - Games by default or the Programs menu) and exposes
+  a shutdown API.
 
 ## Fake Profile Engine
 
@@ -80,11 +81,24 @@ primitives below:
   points).
 - Slot-hook mode reroutes the TrophyAccessor cache-fill entry points (the
   GetOrCreate PLT funnels - one loader-filled BSS slot per record class
-  covers every creation path) to self-contained stubs in module padding, so
-  a fake is applied at the moment a record is created - no monitoring loop,
-  no heap races. Every stub fails safe: gates are checked before any
-  dereference, and a wrong mapping degrades to a passthrough, never to a
-  write or a crash.
+  covers every creation path) to self-contained stubs, so a fake is
+  applied at the moment a record is created - no monitoring loop, no heap
+  races. Every stub fails safe: gates are checked before any dereference,
+  and a wrong mapping degrades to a passthrough, never to a write or a
+  crash. An earlier design kept the stubs in the per-host cave home (an
+  anonymous RWX mapping); its pages are dirty-pinned (leaf-PTE A|M) at
+  arm time and re-pinned by the watchdog every tick, so the kernel cannot
+  discard them as "clean" anon pages and refill them with zeros - the
+  failure mode behind the ShellUI SIGSEGV #10, where the
+  devkit Target Manager's own debug read hit the dropped home page
+  (its sibling #9 was the NX variant of the same window). The file-backed
+  .text seams need a different belt:
+  the file-page launder ignores leaf-PTE A|M, so
+  those pages are COW-armed - one identical-bytes PT_IO store turns them
+  into private dirty anon copies - and a seam that still drops refaults
+  stock bytes (a benign unhook) and is rehooked by the watchdog. A
+  body-entry gate belt was investigated and dropped: the UR funnel's
+  body has only 12 bytes of front padding while the gate needs 13.
 - First-call fake: the seams and caves are static, self-contained, and inert
   until called, so they are armed the moment a host is found - during the
   init hold too - together with the current fake block and the record
@@ -99,10 +113,16 @@ primitives below:
   left untouched by default (config `isa` off).
 - Cave watchdog: every engine tick (10 Hz), including the idle window after
   a game closes, the watchdog re-reads the leaf PTE of every patched page,
-  re-asserts RWX, and byte-compares all caves and stubs against reference
-  copies. Memory pressure after a game silently strips the execute bit from
-  patched pages (see Reverse-Engineering Milestones); the watchdog heals
-  that within one tick, before anything can fetch a faulted cave.
+  re-asserts RWX, and byte-compares all caves, stubs, seams, and body
+  pointers against reference copies (re-pin of the leaf-PTE A|M bits
+  included; the cave-home pages are re-pinned every tick). The cave home
+  is additionally dirty-pinned at arm time, so memory pressure cannot
+  drop it in the first place - the Target-Manager SIGSEGV
+  (crash #10) died exactly on that race. Memory pressure
+  after a game silently strips the execute bit from patched pages or
+  discards dmap-modified "clean" file pages (see Reverse-Engineering
+  Milestones); the watchdog heals that within one tick, before anything can
+  fetch a faulted cave.
 - Crash-catcher: a 500 ms poller watches every host with armed patches. If
   one dies, the engine captures the evidence before the console can reboot:
   log stamps with time-since-last-command/write, fresh coredumps copied from
@@ -125,7 +145,7 @@ starts with the console, loads `/data/TrophyInfo/config.json`, and keeps the
 fake alive for the whole session. Its engine log lives in
 `/data/TrophyInfo/trophy-info-auto.log` and is also served at `:5919/`.
 
-The two payloads can be resident at the same time (2026-11-17): the auto
+The two payloads can be resident at the same time: the auto
 engine ALWAYS owns the host patches. The full payload detects a live auto
 engine over `/data/TrophyInfo/engine-auto.pid`, demotes itself to forward
 mode (its own patchers idle) and forwards every profile control call from
@@ -260,7 +280,7 @@ trophy-info-auto.elf
 Assets are compiled into the binary at build time (`gen-asset-module.py`),
 and the injected worker is built and embedded automatically
 (`gen-blob-module.py`) - editing the HTML needs no manual regeneration.
-`./build.sh` runs the same build with `BUILD_VERSION=1.0.1`.
+`./build.sh` runs the same build with `BUILD_VERSION=1.0.2`.
 
 Generated build outputs are intentionally ignored by git:
 

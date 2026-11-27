@@ -87,6 +87,19 @@ fatal_signal_handler(int sig) {
 void
 ti_diag_init(void) {
   ensure_diag_dir();
+
+  /* Bug B hardening: the payload console pipes are shared
+   * process-wide state.  If the reader on the other end stops draining,
+   * a blocking write/fflush to stdout stalls the caller FOREVER - and
+   * since ti_log holds g_diag_lock across the console write, one stuck
+   * logger freezes every other logger in the process with it.  Put both
+   * standard streams into O_NONBLOCK so a wedged console can never hold
+   * the log lock; the file record below is the durable copy anyway. */
+  for(int fd = 1; fd <= 2; fd++) {
+    int fl = fcntl(fd, F_GETFL);
+    if(fl >= 0 && !(fl & O_NONBLOCK))
+      fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  }
 }
 
 void
@@ -130,15 +143,23 @@ ti_log(const char *fmt, ...) {
   }
   if((size_t)line_n >= sizeof(line)) line_n = (int)sizeof(line) - 1;
 
-  fputs(line, stdout);
-  fflush(stdout);
-
+  /* file-first: the durable record lands even if the
+   * console pipe misbehaves.  The console write is best-effort - with
+   * O_NONBLOCK (ti_diag_init) it cannot hang, and a failed write is
+   * silently dropped.  ferror is reset so one full pipe buffer does not
+   * poison the stream for future writes. */
   ensure_diag_dir();
   FILE *file = fopen(TI_LOG_PATH, "a");
   if(file) {
     fwrite(line, 1, (size_t)line_n, file);
     fclose(file);
   }
+
+  fputs(line, stdout);
+  fflush(stdout);
+  if(ferror(stdout))
+    clearerr(stdout);
+
   pthread_mutex_unlock(&g_diag_lock);
   errno = saved_errno;
 }

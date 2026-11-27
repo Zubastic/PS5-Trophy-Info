@@ -16,6 +16,7 @@
 
 #include <ps5/kernel.h>
 
+#include "sdk_lock.h"
 #include "ti_app_installer.h"
 #include "ti_diag.h"
 #include "ti_notify.h"
@@ -47,16 +48,23 @@
   extern const size_t name##_size
 
 INCASSET(ti_launcher_param_json, "assets-app/param.json");
-/* v0.7: English-only tile manifest - "tile_lang" setting swaps the
+/* English-only tile manifest - "tile_lang" setting swaps the
  * localized titleName table for a single en-US entry */
 INCASSET(ti_launcher_param_json_en, "assets-app/param-en.json");
+/* Programs-menu tile manifests - the "tile_section" setting swaps the
+ * Games-section manifests (applicationCategoryType 0) for these
+ * (65536, the shape dump-forge's tile uses) */
+INCASSET(ti_launcher_param_json_app, "assets-app/param-app.json");
+INCASSET(ti_launcher_param_json_app_en, "assets-app/param-app-en.json");
 INCASSET(ti_launcher_icon0_png, "assets-app/icon0.png");
 
 /* Web app settings globals (ti_app_installer.h contract; load/save
  * live further down): "tile" 1 = install the launcher tile (default),
- * "tile_lang" 0 = localized tile title (default), 1 = English-only. */
+ * "tile_lang" 0 = localized tile title (default), 1 = English-only,
+ * "tile_section" 0 = Games section (default), 1 = programs menu. */
 static int g_set_tile = 1;
 static int g_set_tile_lang = 0;
+static int g_set_tile_section = 0;
 static int g_set_loaded = 0;
 
 typedef int (*app_install_title_dir_fn)(const char *, const char *, void *);
@@ -80,14 +88,34 @@ static pthread_mutex_t g_launcher_start_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_launcher_install_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_launcher_started = 0;
 
+/* Bug B diagnostics: the launcher thread of the first
+ * deployment vanished between "launcher started" and the first log after
+ * a module resolve - the watchdog needs to know WHERE it is.  The stage
+ * is set BEFORE each step (stage = step about to run / possibly stuck
+ * in):
+ *   1 = thread started        2 = netctl resolve/init
+ *   3 = user service resolve  4 = appinst install
+ *   5 = launcher complete */
+static volatile int g_launcher_stage = 0;
+
+int
+ti_launcher_stage(void) {
+  return g_launcher_stage;
+}
+
 static const uint8_t g_install_marker[] = TI_INSTALL_MARKER;
 
 static int
 resolve_module_handle(const char *module, const char *path, uint32_t *handle) {
-  int rc = kernel_dynlib_handle(-1, module, handle);
+  /* pre-call log: the post-call log never fires when the
+   * SDK pipe primitive hangs INSIDE the call - the launcher hang of the
+   * first deployment was invisible between two logs       */
+  ti_log("launcher resolving %s", module);
+  int rc = ti_sdk_dynlib_handle(-1, module, handle);
   if(rc == 0) return 0;
 
   if(path && path[0]) {
+    ti_log("launcher loading %s", path);
     int load_rc = sceKernelLoadStartModule(path, 0, NULL, 0, NULL, NULL);
     ti_log("launcher load module %s rc=0x%08x", path, (unsigned)load_rc);
     if(load_rc > 0) {
@@ -95,7 +123,7 @@ resolve_module_handle(const char *module, const char *path, uint32_t *handle) {
       return 0;
     }
 
-    rc = kernel_dynlib_handle(-1, module, handle);
+    rc = ti_sdk_dynlib_handle(-1, module, handle);
     if(rc == 0) return 0;
   }
 
@@ -114,7 +142,7 @@ resolve_module_nid(const char *module, const char *path, const char *nid,
   int rc = resolve_module_handle(module, path, &handle);
   if(rc != 0) return rc;
 
-  addr = (void *)kernel_dynlib_resolve(-1, handle, nid);
+  addr = (void *)ti_sdk_dynlib_resolve(-1, handle, nid);
   if(!addr) return -2;
 
   *out = addr;
@@ -133,7 +161,7 @@ resolve_module_symbol(const char *module, const char *path, const char *symbol,
   int rc = resolve_module_handle(module, path, &handle);
   if(rc != 0) return rc;
 
-  addr = (void *)kernel_dynlib_dlsym(-1, handle, symbol);
+  addr = (void *)ti_sdk_dynlib_dlsym(-1, handle, symbol);
   if(!addr) return -2;
 
   *out = addr;
@@ -216,6 +244,26 @@ ensure_data_dir(void) {
   return mkdir_if_needed(TI_DATA_DIR);
 }
 
+/* The param.json manifest decides the home-screen section:
+ * applicationCategoryType 0 = the Games section, 65536 = the
+ * programs menu (the shape dump-forge's tile registers with).
+ * tile_lang picks the localized or the English-only title table
+ * on top of that. */
+static void
+pick_launcher_manifest(const uint8_t **data, size_t *size) {
+  if(g_set_tile_section) {
+    *data = g_set_tile_lang ? ti_launcher_param_json_app_en
+                            : ti_launcher_param_json_app;
+    *size = g_set_tile_lang ? ti_launcher_param_json_app_en_size
+                            : ti_launcher_param_json_app_size;
+    return;
+  }
+  *data = g_set_tile_lang ? ti_launcher_param_json_en
+                          : ti_launcher_param_json;
+  *size = g_set_tile_lang ? ti_launcher_param_json_en_size
+                          : ti_launcher_param_json_size;
+}
+
 static int
 install_app(const appinst_api_t *api, const char *title_id, const char *dir) {
   if(api->install_title_dir) {
@@ -255,6 +303,7 @@ init_ps5_services(void) {
   netctl_init_fn netctl_init = NULL;
   user_service_initialize_fn user_service_initialize = NULL;
 
+  g_launcher_stage = 2;
   int netctl_resolve_rc =
       resolve_module_symbol(TI_NETCTL_MODULE, TI_NETCTL_PATH, "sceNetCtlInit",
                             (void **)&netctl_init);
@@ -266,6 +315,7 @@ init_ps5_services(void) {
            (unsigned)netctl_resolve_rc);
   }
 
+  g_launcher_stage = 3;
   int user_resolve_rc =
       resolve_module_symbol(TI_USER_SERVICE_MODULE, TI_USER_SERVICE_PATH,
                             "sceUserServiceInitialize",
@@ -287,6 +337,8 @@ ti_install_app_if_needed(void) {
   char sce_sys_dir[256];
   char param_path[256];
   char icon_path[256];
+  const uint8_t *param_data;
+  size_t param_size;
 
   resolve_appinst(&api);
 
@@ -323,10 +375,8 @@ ti_install_app_if_needed(void) {
     return -1;
   }
 
-  if(write_file(param_path, g_set_tile_lang ? ti_launcher_param_json_en
-                                            : ti_launcher_param_json,
-                g_set_tile_lang ? ti_launcher_param_json_en_size
-                                : ti_launcher_param_json_size) != 0) {
+  pick_launcher_manifest(&param_data, &param_size);
+  if(write_file(param_path, param_data, param_size) != 0) {
     ti_log("launcher install failed writing %s errno=%d", param_path, errno);
     ti_notify_message("Home tile setup failed", "Use web UI");
     return -1;
@@ -407,7 +457,7 @@ ti_launcher_remove(void) {
   ti_log("launcher remove complete rc=0x%08x", (unsigned)rc);
 
 out:
-  /* v0.7: allow a later ti_launcher_start() to run the install thread
+  /* allow a later ti_launcher_start() to run the install thread
    * again - without this reset a tile removed and re-enabled within the
    * same payload session (tile toggle, tile language change) never came
    * back until a payload restart */
@@ -423,11 +473,14 @@ launcher_thread(void *arg) {
   (void)arg;
 
   ti_log("launcher started after web server");
+  g_launcher_stage = 1;
 
   pthread_mutex_lock(&g_launcher_install_lock);
   init_ps5_services();
+  g_launcher_stage = 4;
   int app_install_status = ti_install_app_if_needed();
   pthread_mutex_unlock(&g_launcher_install_lock);
+  g_launcher_stage = 5;
   if(app_install_status >= 0) {
     ti_log("launcher ready rc=%d", app_install_status);
   } else {
@@ -474,8 +527,10 @@ ti_launcher_start(void) {
  *              the historic always-install behavior)
  *   "tile_lang" 0 = localized tile title (24 languages, default),
  *              1 = English-only title
+ *   "tile_section" 0 = Games section (default), 1 = programs menu
  * Atomic tmp+rename like the engine config. (The globals live at the
- * top of the file - the install path reads g_set_tile_lang.) */
+ * top of the file - the install path reads g_set_tile_lang and
+ * g_set_tile_section.) */
 
 int
 ti_settings_tile(void) {
@@ -487,6 +542,11 @@ ti_settings_tile_lang(void) {
   return g_set_loaded ? g_set_tile_lang : 0;
 }
 
+int
+ti_settings_tile_section(void) {
+  return g_set_loaded ? g_set_tile_section : 0;
+}
+
 static int
 ti_settings_save(void) {
   char tmp[256];
@@ -496,8 +556,9 @@ ti_settings_save(void) {
     ti_log("settings save failed %s errno=%d", tmp, errno);
     return -1;
   }
-  fprintf(f, "{ \"tile\": %d, \"tile_lang\": %d }\n",
-          g_set_tile ? 1 : 0, g_set_tile_lang ? 1 : 0);
+  fprintf(f, "{ \"tile\": %d, \"tile_lang\": %d, \"tile_section\": %d }\n",
+          g_set_tile ? 1 : 0, g_set_tile_lang ? 1 : 0,
+          g_set_tile_section ? 1 : 0);
   if(fclose(f) != 0 || rename(tmp, TI_SETTINGS_PATH) != 0) {
     ti_log("settings save rename failed errno=%d", errno);
     unlink(tmp);
@@ -514,6 +575,7 @@ ti_settings_load(void) {
   }
   g_set_tile = 1;      /* default: historic always-install behavior */
   g_set_tile_lang = 0; /* default: localized tile title             */
+  g_set_tile_section = 0; /* default: the Games section             */
   g_set_loaded = 1;
 
   FILE *f = fopen(TI_SETTINGS_PATH, "r");
@@ -536,7 +598,7 @@ ti_settings_load(void) {
       ti_log("settings loaded: tile=%d", g_set_tile);
     }
   }
-  /* v0.7: "tile_lang" - 0 = localized tile title (default), 1 =
+  /* "tile_lang" - 0 = localized tile title (default), 1 =
    * English-only; the strstr anchor must not match inside "tile_lang",
    * hence the explicit key scan after the "tile" one */
   key = strstr(buf, "\"tile_lang\"");
@@ -546,6 +608,19 @@ ti_settings_load(void) {
       long v = strtol(colon + 1, NULL, 10);
       g_set_tile_lang = (v != 0);
       ti_log("settings loaded: tile_lang=%d", g_set_tile_lang);
+    }
+  }
+  /* "tile_section" - 0 = the Games section (default), 1 = the
+   * programs menu.  Like above, the quoted anchors cannot collide:
+   * "tile" ends at its closing quote, the longer keys continue with
+   * an underscore after it */
+  key = strstr(buf, "\"tile_section\"");
+  if(key) {
+    const char *colon = strchr(key, ':');
+    if(colon) {
+      long v = strtol(colon + 1, NULL, 10);
+      g_set_tile_section = (v != 0);
+      ti_log("settings loaded: tile_section=%d", g_set_tile_section);
     }
   }
   return 0;
@@ -568,7 +643,7 @@ ti_settings_set_tile(int on, int *out_removed) {
   return 0;
 }
 
-/* v0.7: switch the tile title language (0 = localized 24-language
+/* switch the tile title language (0 = localized 24-language
  * manifest, 1 = English-only).  The manifest is written at install
  * time, so a change while the tile is installed forces a reinstall
  * (remove + install) - the PS5 home screen caches the title table
@@ -582,6 +657,28 @@ ti_settings_set_tile_lang(int en, int *out_reinstalled) {
   g_set_tile_lang = en;
   ti_settings_save();
   ti_log("settings: tile_lang=%d", g_set_tile_lang);
+
+  if(!ti_launcher_installed()) return 0; /* applied on the next install */
+  if(ti_launcher_remove() != 0) return -1;
+  if(ti_launcher_start() != 0) return -1;
+  if(out_reinstalled) *out_reinstalled = 1;
+  return 0;
+}
+
+/* move the tile between the home-screen sections (0 = the Games
+ * section, 1 = the programs menu).  The category lives in the
+ * manifest written at install time, so a change with the tile
+ * installed forces the same remove + install reinstall as the
+ * language switch.  *out_reinstalled reports that a reinstall ran. */
+int
+ti_settings_set_tile_section(int apps, int *out_reinstalled) {
+  if(out_reinstalled) *out_reinstalled = 0;
+  if(!g_set_loaded) ti_settings_load();
+  apps = apps ? 1 : 0;
+  if(g_set_tile_section == apps) return 0; /* no change */
+  g_set_tile_section = apps;
+  ti_settings_save();
+  ti_log("settings: tile_section=%d", g_set_tile_section);
 
   if(!ti_launcher_installed()) return 0; /* applied on the next install */
   if(ti_launcher_remove() != 0) return -1;

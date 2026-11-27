@@ -9,13 +9,13 @@
  *
  *   .text.entry @ 0x0000 : seven 0x40-byte entry slots (six getter stubs
  *       + the slot-6 TrophyWebApi_Execute passthrough trampoline).  LEGACY
- *       (v3 E9 mechanics, no longer patched by the payload) but the layout
+ *       (legacy E9 mechanics, no longer patched by the payload) but the layout
  *       is kept so slot offsets stay stable.
  *
  *   .cabi @ 0x01c0 : legacy tick trampoline (cabi_worker).
  *
  *   .thrent @ 0x0200 : worker_thread_main - the pthread entry the payload
- *       spawns via the ptrace stager (v4 thread mode).
+ *       spawns via the ptrace stager (thread mode).
  *
  *   .ctl @ 0x2000 : the control block (struct worker_ctl, worker_ctl.h).
  *       Entry stubs reference it RIP-relative; the outside payload reads
@@ -25,7 +25,7 @@
  *       the copy.
  *
  * Everything in between (.text/.rodata) is position-flexible; it must only
- * stay below 0x3000 (v4: the reader's rodata outgrew the old 0x2000 cut).
+ * stay below 0x3000 (the reader's rodata outgrew the old 0x2000 cut).
  */
 
 OUTPUT_FORMAT("elf64-x86-64")
@@ -47,7 +47,7 @@ SECTIONS
     KEEP(*(.cabi))
   }
 
-  /* fixed-offset thread entry (v4): the payload passes blob_base+0x200 to
+  /* fixed-offset thread entry: the payload passes blob_base+0x200 to
    * pthread_create through the ptrace stager. */
   .thrent 0x200 : {
     KEEP(*(.thrent))

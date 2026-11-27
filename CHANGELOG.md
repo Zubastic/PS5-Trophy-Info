@@ -1,5 +1,182 @@
 # Changelog
 
+## 1.0.2
+
+### Added
+
+- **Config kill-switches** (config.json + runtime GET): `"hooks"`
+  (default on; 0 = pure observer - no new installs, caves, slot hooks
+  or ISA stubs; already-armed hooks are NOT torn down;
+  `GET /hooks?v=0|1`), `"wire"` (default on; 0 = patches apply but the
+  kstuff remote mlock is skipped; `GET /wire?v=0|1`), `"sh"` (default
+  off; the diagnostics-only SH pad/body detour; `GET /sh?v=1` re-arms
+  it at runtime).  The startup line reads
+  `isa=%d hooks=%d wire=%d sh=%d`.
+- **SDK call serialization** (`src/sdk_lock.[ch]`): the
+  ps5-payload-sdk `kernel_*` primitives are a multi-syscall pipe
+  protocol with NO thread-safety - interleaved calls from the engine's
+  threads corrupt the pipe state (readers consume each other's fill or
+  block in SYS_read forever; the full payload hung on its first
+  deployment).  Every top-level SDK call now goes through one leaf
+  mutex (`ti_sdk_*` wrappers; lock order g_hosts_mtx -> g_pt_mtx ->
+  ti_sdk_mtx).
+- **Kstuff gateway gate**: the kekcall handler checks the CALLER's
+  credential and the SMP-proven kstuff client runs under a different
+  authid than this engine, so every kekcall (readiness probe, remote
+  mlock) runs inside `kstuff_gate_enter/leave`: the authid is swapped
+  to the SMP-proven value for ONE op and restored (caps deliberately
+  untouched); retry cadence 15 s while the gateway is down, so a
+  boot-time race with the kstuff daemon is no longer a life sentence.
+- **Diagnosability hardening**: O_NONBLOCK payload console pipes,
+  ti_log writes the file record first, 30 s client socket timeouts,
+  launcher stage counter, watchdog heartbeat (one log line per
+  minute).
+- **Tile section setting** (`tile_section` in settings.json +
+  `?tileSection=0|1` on `/api/ti/settings` + a Settings-dialog
+  checkbox): the home-screen launcher tile registers in the Games
+  section (default, `applicationCategoryType` 0) or in the Programs
+  menu (65536 - the shape dump-forge tiles register with); a change
+  with the tile installed forces a reinstall, and the choice survives
+  payload restarts.
+
+### Changed
+
+- **Wire rework**: every page that hosts engine code/data or carries a
+  seam is mlocked in the TARGET's address space (kstuff remote-syscall
+  gateway) BEFORE any byte is written and stays wired for the host's
+  lifetime (`host_wire_locked`/`host_wire_x_locked` at every install
+  site).  A wired page cannot be dropped by the page daemon, so it can
+  never re-fault with stock bytes or zeros, and a foreign read of it
+  never faults under the non-sleeping mdbg mutex; failures leave the
+  installer gated ("could not retain hook pages; hooks not
+  installed").  While the gateway is down mf/mf2 arm UNWIRED once
+  every hosting page passed its own dmap residency check
+  (`proc_getpaddr` refuses non-resident pages, so nothing is ever
+  written blind), the wd byte watches guard the pages meanwhile, the
+  gateway DOWN probe runs every 2 s, and a wd upgrade pass mlocks them
+  the moment the gateway rises ("boot arm upgraded" in the log) - the
+  boot no longer renders real zeros until the gateway rises.
+  `wire_cache_drop_locked` releases the wire-cache entry when a lib
+  unloads, so a reload re-wires honestly.
+- **Entry-detour hook (the UR/TR GetOrCreate funnel)**: the PLT slots
+  are NEVER written again - `TA_SLOT_UR`/`TA_SLOT_TR` keep the stock
+  loader-written body VAs forever.  The hook is a 5-byte E9 at each
+  GetOrCreate body entry (UR 0x33040, TR 0x33BD0) pointing into the
+  RX-tail caves (0x75D00/0x75D80 - the same hot .text page as the
+  mf/mf2 caves, wired at install): [displaced prologue 11B][inc dword
+  [rip+SH_CNT_*]][jmp rel32 -> orig+11].  Event-only: the old
+  slot-redirect wrapper (fake-copy + real-capture at the slot) is
+  retired - mf2 fakes every fresh record at its producer, mf the
+  merges, the cf ticker re-asserts the cached objects, real.json works
+  from the stored values.  Safety gates (a bad patch can never be
+  written): thunk signature check, prologue gate
+  `55 48 8b ec 48 81 ec` + body[11] in {0x48,0x4C}, cave write +
+  read-back verify, E9 write + read-back verify with stock-byte
+  rollback, adopt path recovers the prologue from the cave body.
+  Older-generation slot/stub artifacts (RX-tail stubs, RW-padding
+  stubs) are healed back to the stock body from the saved SH_ORIG_*
+  slots (which the zeroing does not touch).  wd rework: the slot watch
+  now WANTS the stock body (any drift restores stock), the cave bodies
+  and entry E9s get byte watches; `sh_restore` swaps the E9 for the
+  saved stock bytes and never touches the slots.
+- **SH pad/body detour parked by default** (config `"sh"`, default
+  false): the detour is diagnostics-only (activation counters - the
+  fake values come from mf/mf2/cf/rn, which stay live), and the
+  kstuff-gate mlock could not be proven to protect the pad page, so by
+  default the pad page carries NO engine bytes at all.  The pad/body
+  pin retries on EVERY pass until the wire cache holds the page (a
+  fresh dmap read proves residency immediately before the mlock -
+  never lock a cold page; the first defer is logged once as "pad pin
+  pending - kstuff gate not ready").  A runtime park heals armed hosts
+  back to stock (entry bytes + NOP pad, entry first - a restored entry
+  makes the pad inert even if the pad write fails);
+  `sh_park_stale_locked` heals a stale detour left by an engine
+  restart without a console reboot; silent on stock or foreign entries
+  (a compiler never opens a function with a backwards jmp).  The park
+  gate runs BEFORE the "hooks" kill-switch: parking removes engine
+  bytes (a heal), it installs nothing, so it works in pure-observer
+  mode too.
+- **Teardown dehook**: when the trophy UI closes, ShellUI unmaps the
+  RNPS app's modules and munmap wins over WIRE (mlock does not survive
+  a mapping teardown).  After a TWO-tick handle-gone confirmation the
+  engine proves the TA mapping is still ours (a seam still reads our
+  E9 or the stub page reads our body) and unwinds the seams (mf/mf2,
+  the three ReactNative seams, UR/TR slots); when the mapping is
+  already gone the armed state is dropped WITHOUT writes - a stale VA
+  another module may now own is never written blind.  The wd rehook
+  loop gained a `map_ta==0` branch that polls (~1 s) for the module
+  reload and re-resolves handle+base; the TA/RN bases are FORGOTTEN
+  because the reload re-randomises them.  wd integrity backstop: an
+  armed slot unreadable for three consecutive ticks, or whose value is
+  neither our stub, 0, nor a body inside the TA image, releases the
+  hooks instead of being re-pointed blind.  T1-stub zeroing re-reads
+  the object header after the burst and a klass mismatch ("vanished
+  mid-zero") means the object is never touched again.
+- **ISA guard**: every cf tick, for every live host and before the
+  hooked/sane gate, the `sceNpTrophySystemIsServerAvailable` fn pages
+  (libSceNpTrophy2 / libSceNpTrophy) are WIRED through the
+  remote-mlock gateway as soon as the dynlib handle resolves - mlock
+  faults the page in inside the kernel (sleeps legally, no borrow), so
+  kstuff's later fault-in read always lands on a resident page.  The
+  guard runs on the JWFAST tick (it must also run in fwd mode and
+  during the primary-init hold) and is additionally gated by
+  `"hooks"`; `isa_patch_host_locked` remains the parity backstop.
+- **Canonical record shape**: `ti_record_edit_ts` promotes
+  unlocked-no-ts (0x10) records to the canonical organic 11.20 shape
+  (state 0x11, flags 0x2000, ts1=ts2=unlock moment) - the old shape
+  rendered as NOT earned in the console UI.
+- **Display-sync**: the web grid and the engine's
+  `unlocked_count`/`last_unlock_ts` earn on state bit0 only
+  (`(state & 1) != 0`), matching the console-canonical rule; 0x10
+  touched-not-earned records no longer show unlocked in the payload
+  while the console shows them locked.  The PS4 export view keeps its
+  own v1 semantics (0 = locked, 0x100 = unlocked) untouched.
+- **UI**: the trophy dialog's "show JSON" window now opens ABOVE the
+  dialog (`#json-modal` z-index raised above the dialog backdrop);
+  the other showJson callers (settings dump, game JSON) are
+  unaffected.
+
+### Fixed
+
+- **The proxied-exception SIGSEGV class is closed.**  The kernel
+  executes a foreign mdbg read memop by BORROWING a thread of the
+  target process; the borrowed context must not sleep, so a read
+  needing a lazy page-in (or a borrow hitting a nonsleeping lock) is
+  answered with a proxied SIGSEGV delivered to that innocent host
+  thread (rip = libkernel_sys+0x2a7c, banner `proxied exception`).
+  The last three foreign mdbg read sites are gone: the ISA-parity
+  fault-in on the not-yet-resident IsServerAvailable page (the stub
+  now waits for a dmap-proven residency and applies on the next tick),
+  host_sane's cross-check leg (replaced by the PTE gate + dmap walk +
+  an all-zero/all-0xFF plausibility check - map_mono points at the
+  START OF TEXT, not an ELF header), and the adopt blob probe's mdbg
+  leg (dmap-only now).  With zero foreign memops the class is closed
+  completely, not just throttled.  /mem is a dmap walk; the pdump
+  region filter accepts `prot & 5` (X-only module-text regions were
+  silently dropped).
+- **wd byte-watch coverage**: the SH_ORIG body-pointer qwords (a stale
+  value would send the stub into a foreign body) and the
+  runtime-computed seam patches (mf/mf2/NE; the installed E9 bytes are
+  stashed at arm time as the reference - a lost pin had silently
+  unhooked the path with stock bytes back and nothing watching).
+
+### Removed
+
+- **Dead ptrace-inject primitives** (~300 lines) from
+  `ptrace_inject.h`: `pt_call`, `pt_call2`, `pt_mmap`, `pt_munmap`,
+  `pt_msync`, `pt_syscall`, `pt_copyout`, `pt_getregs`/`pt_setregs`,
+  `pt_step`/`pt_continue`, `pt_private_entry_rsp`, the `struct reg`
+  fallback block and the mmap/munmap/msync defines - all served the
+  retired remote-inject scheme (the last callers were deleted by the
+  entry-detour rework).  The surviving header is the runtime ctl-write
+  trio (`pt_attach`/`pt_copyin`/`pt_detach` + `pt_wait_stop` +
+  `PTRACE_AUTHID`) used by `ctl_write_pt`.
+- **Dead inject-path code** in `ti_fake_mono.c` (`hook_patch_bytes`,
+  `install_worker*`) and the retired slot-redirect wrapper machinery
+  (SH home installer, `find_libkernel_syms`, the wrapper's
+  enable/fake/hid stub logic that read those fields; the SH block
+  fields themselves are kept and zeroed at arm time).
+
 ## 1.0.1 - 2026-11-22
 
 ### Fixed
@@ -116,8 +293,7 @@
 
 ## 1.0.0 - 2026-11-19
 
-First release.  The whole 2026-11-13..11-19 development is squashed into
-this single version.
+First release.  Covers the 2026-11-13..11-19 development.
 
 ### Added
 
@@ -139,7 +315,7 @@ this single version.
     padding (0xFFB00/0xFFB78): records are born with the fake fields
     already applied (enable + fake image in the SH block, transparent
     passthrough on klass mismatch / enable=0).
-  - **Cache fake (v5-b)** - the ticker walks the live ObjectCache ring
+  - **Cache fake** - the ticker walks the live ObjectCache ring
     and enforces the fake on the cached UserRecord objects themselves
     (learned klass, per-slot on/off/revert, learned-real store for
     restores).
@@ -210,7 +386,7 @@ this single version.
 - **mf2 seam off-by-one** - the E9 displacement must be computed from
   seam+5 (where the CPU resumes), not seam+6 (jumped to cave-1 = zero
   page -> SIGSEGV on the first over-Apply fetch); the adopt path now
-  verifies the target the way the CPU does and heals a stale 1.0.0-dev
+  verifies the target the way the CPU does and heals a stale pre-release
   seam automatically.
 - **Post-game SceShellUI SIGSEGV** - root cause was the lost-X PTE
   rebuild above (not byte corruption: capstone/IDA scans proved zero
@@ -225,4 +401,4 @@ this single version.
 - Console is offline (PSN never reachable, fw 11.20, never updated): all
   feature/config state is local; diagnostics assume no server.
 - Builds are user-driven (Linux VM, `./build.sh`); `BUILD_VERSION` is
-  pinned to the release being built (1.0.1).
+  pinned to the release being built.

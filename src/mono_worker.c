@@ -6,12 +6,12 @@
  * mapping inside the host process
  * (ptrace inject, OnionHEN scheme - see ptrace_inject.h).
  *
- * Execution context (v4): worker_thread_main (blob+0x200, .thrent) runs as
+ * Execution context: worker_thread_main (blob+0x200, .thrent) runs as
  * a real pthread inside the host.  It attaches to mono (thread_attach via
  * the fn table the payload resolved with kernel_dynlib_dlsym) and polls
  * CTL_THR_CMD, so mono_* calls happen on a live, properly attached thread.
  *
- * Legacy E9-hook context (v3) is kept for reference: the entry stubs below
+ * Legacy E9-hook context is kept for reference: the entry stubs below
  * are no longer patched into any getter, but the blob layout (entry slots,
  * .cabi trampoline, .ctl offsets) is unchanged so old ctl tooling keeps
  * working.
@@ -28,7 +28,7 @@
  *     mono API ("UserRecord"/"TrackerData"/"TrophyRecord"); on mismatch
  *     only the raw qwords are logged (FW-resilient degradation);
  *   - all output goes to the append-only ctl.log ring; the outside
- *     payload tail-reads it via mdbg_copyout.
+ *     payload tail-reads it via PTE-validated dmap reads (no mdbg).
  *
  * No libc.  No allocation.  Bounded loops only.
  */
@@ -62,7 +62,7 @@ struct worker_ctl {
   uint32_t log_len;        /* 0x12C */
   char log[WORKER_LOG_LEN];/* 0x130 (ends 0x1930)                    */
   uint8_t pad_1930[0x10];  /* explicit: thr fields at 0x1940          */
-  /* v4 thread-mode fields (offsets asserted below) */
+  /* thread-mode fields (offsets asserted below)    */
   uint32_t thr_cmd;        /* 0x1940 outside -> thread                 */
   uint32_t thr_done;       /* 0x1944 thread echo                       */
   uint32_t flags2;         /* 0x1948 (bit0: mono-fake, future)         */
@@ -738,7 +738,7 @@ __asm__(
 );
 
 /* ------------------------------------------------------------------ */
-/* Thread mode (v4, OnionHEN scheme)                                    */
+/* Thread mode (OnionHEN scheme)                                        */
 /* The payload attaches with ptrace, mmaps a fresh RWX buffer in the    */
 /* host, copies this blob there and spawns worker_thread_main as a real */
 /* thread via a pthread_create stager.  The thread attaches to mono on  */

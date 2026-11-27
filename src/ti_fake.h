@@ -22,7 +22,7 @@
  * /data/TrophyInfo/config.json: every state change saves, every engine
  * start (manual or autoloader) reloads and re-applies them.
  *
- * Coexistence (2026-11-17): trophy-info.elf and trophy-info-auto.elf
+ * Coexistence: trophy-info.elf and trophy-info-auto.elf
  * can be resident at the same time.  The AUTO engine always owns the
  * host patches; the full engine then runs in forward mode - its own
  * patchers are held, and the web UI forwards profile control calls to

@@ -75,6 +75,12 @@ int ti_websrv_get_query_arg(const http_request_t *req, const char *name,
                             char *out, size_t out_size);
 
 /*
+ * Liveness counters for the watchdog heartbeat: how many connections
+ * were accepted and how many requests actually reached dispatch.
+ */
+void ti_websrv_stats(long *accepted, long *served);
+
+/*
  * Bind a listening socket on `port` and run the accept/handle loop
  * until the process exits or an internal exit is requested.
  * Returns 0 on clean shutdown, -1 if the socket could not be bound.

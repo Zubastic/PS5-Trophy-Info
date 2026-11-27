@@ -1,0 +1,32 @@
+{
+  "applicationCategoryType": 65536,
+  "titleId": "PSTI50001",
+  "deeplinkUri": "http://127.0.0.1:5911/",
+  "localizedParameters": {
+    "defaultLanguage": "en-US",
+    "en-US": { "titleName": "Trophy Info" },
+    "ja-JP": { "titleName": "トロフィー情報" },
+    "ru-RU": { "titleName": "Просмотр трофеев" },
+    "de-DE": { "titleName": "Trophäen-Info" },
+    "fr-FR": { "titleName": "Info Trophées" },
+    "es-ES": { "titleName": "Info de Trofeos" },
+    "it-IT": { "titleName": "Info Trofei" },
+    "nl-NL": { "titleName": "Trofee-info" },
+    "pt-BR": { "titleName": "Info de Troféus" },
+    "pl-PL": { "titleName": "Info o Pucharach" },
+    "cs-CZ": { "titleName": "Info o Trofejích" },
+    "hu-HU": { "titleName": "Trófea Információ" },
+    "da-DK": { "titleName": "Trofæ-info" },
+    "sv-SE": { "titleName": "Trofé-info" },
+    "no-NO": { "titleName": "Trofé-info" },
+    "fi-FI": { "titleName": "Palkinto-info" },
+    "el-GR": { "titleName": "Πληροφορίες Τροπαίων" },
+    "ro-RO": { "titleName": "Info Trofee" },
+    "tr-TR": { "titleName": "Kupa Bilgisi" },
+    "ar-AE": { "titleName": "معلومات الجوائز" },
+    "ko-KR": { "titleName": "트로피 정보" },
+    "zh-Hans": { "titleName": "奖杯信息" },
+    "zh-Hant": { "titleName": "獎盃資訊" },
+    "th-TH": { "titleName": "ข้อมูลถ้วยรางวัล" }
+  }
+}

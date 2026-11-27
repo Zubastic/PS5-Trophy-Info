@@ -384,6 +384,11 @@ html:not(.theme-light) .grade{border:1px solid rgba(255,255,255,.32)}
  * (both are .modal-backdrop; equal z-index would follow DOM order and
  * #settings-modal sits later, painting over the dialog) */
 #dlg-backdrop{z-index:110}
+/* the JSON viewer opens from INSIDE the z=110 trophy dialog
+ * (dlg-json button -> dlgOpts.onMore -> showJson) and must stack
+ * above it; the settings dump / game JSON callers run with the
+ * dialog closed, so the raise harms nothing else */
+#json-modal{z-index:120}
 .modal-backdrop.hidden{display:none}
 .modal{width:min(720px,100%);max-height:min(860px,92vh);display:grid;
   grid-template-rows:auto 1fr;background:var(--modal-bg);color:var(--text);
@@ -810,6 +815,10 @@ html:not(.theme-light) .terminated-icon{color:#fff7f8;
         <input type="checkbox" id="set-tile-lang">
         <span id="set-tile-lang-label"></span>
       </label>
+      <label class="chk">
+        <input type="checkbox" id="set-tile-app">
+        <span id="set-tile-app-label"></span>
+      </label>
       <p id="set-bak-state" style="color:var(--muted)"></p>
       <div class="modal-actions">
         <button id="set-bak-clean" class="btn danger hidden"></button>
@@ -909,6 +918,9 @@ const I18N = {
   setTileLang:"English-only tile title",
   setTileLangOk:"Tile language saved",
   setTileLangRe:"Tile reinstalled with the new title",
+  setTileApp:"Tile in the Programs section (instead of Games)",
+  setTileAppOk:"Tile section saved",
+  setTileAppRe:"Tile reinstalled in the new section",
   riskTitle:"Warning",
   riskIntro:"Trophy editing writes trophy data on this console directly.",
   riskP1:"Any trophy editing is at your own risk.",
@@ -972,6 +984,9 @@ const I18N = {
   setTileLang:"Название плитки только на английском",
   setTileLangOk:"Язык плитки сохранён",
   setTileLangRe:"Плитка переустановлена с новым названием",
+  setTileApp:"Плитка в разделе «Программы» (вместо «Игры»)",
+  setTileAppOk:"Раздел плитки сохранён",
+  setTileAppRe:"Плитка переустановлена в новом разделе",
   riskTitle:"Предупреждение",
   riskIntro:"Редактирование трофеев напрямую изменяет данные игр на этой консоли.",
   riskP1:"Любое редактирование трофеев — на ваш страх и риск.",
@@ -1498,6 +1513,7 @@ async function openSettings(){
     const s = await api("/api/ti/settings");
     $("set-tile").checked = !!s.tile;
     $("set-tile-lang").checked = !!s.tileLang;
+    $("set-tile-app").checked = !!s.tileSection;
     $("set-tile-state").textContent =
       s.installed ? T("setTileInstalled") : T("setTileAbsent");
     /* the tile can only be removed while it is actually installed */
@@ -1524,7 +1540,7 @@ $("set-tile").onchange = async () => {
     errToast(e);
   }
 };
-/* v0.7: tile title language - English-only instead of the localized
+/* tile title language - English-only instead of the localized
  * manifest; a change with the tile installed forces a reinstall */
 $("set-tile-lang").onchange = async () => {
   const en = $("set-tile-lang").checked ? 1 : 0;
@@ -1540,6 +1556,22 @@ $("set-tile-lang").onchange = async () => {
     errToast(e);
   }
 };
+/* tile home-screen section - the programs menu instead of the Games
+ * section; a change with the tile installed forces a reinstall */
+$("set-tile-app").onchange = async () => {
+  const app = $("set-tile-app").checked ? 1 : 0;
+  try{
+    const r = await api("/api/ti/settings?tileSection=" + app, {method:"POST"});
+    toast(T("setTileAppOk"));
+    if(r.reinstalled) toast(T("setTileAppRe"));
+    $("set-tile-state").textContent =
+      r.installed ? T("setTileInstalled") : T("setTileAbsent");
+    $("set-uninstall").classList.toggle("hidden", !r.installed);
+  }catch(e){
+    $("set-tile-app").checked = !app;  /* revert on failure */
+    errToast(e);
+  }
+};
 $("set-bak-clean").onclick = async () => {
   if(!await confirmDlg(T("setBakClean"), T("setBakConfirm"))) return;
   try{
@@ -1548,13 +1580,14 @@ $("set-bak-clean").onclick = async () => {
     setBakLine(0, 0);
   }catch(e){ errToast(e); }
 };
-/* v0.7: engine memory dump (dmap, honest channel) - the engine's
+/* engine memory dump (dmap, honest channel) - the engine's
  * /dmem route proxied through /api/ti/eng; the reply is plain text */
 function setDumpLabels(){
   $("set-dump").textContent = T("setDump");
   $("set-pdump").textContent = T("setPDump");
   $("set-uninstall").textContent = T("setUninstall");
   $("set-tile-lang-label").textContent = T("setTileLang");
+  $("set-tile-app-label").textContent = T("setTileApp");
 }
 $("set-dump").onclick = async () => {
   const r = await dlg(T("setDump"), {
@@ -1586,7 +1619,7 @@ $("set-dump").onclick = async () => {
     showJson(T("setDump"), await resp.text());
   }catch(e){ errToast(e); }
 };
-/* v0.7: full process memory dump (kernel-11.20-data.bin style) - starts
+/* full process memory dump (kernel-11.20-data.bin style) - starts
  * the engine's /pdump via the read-only proxy and polls the progress */
 let pdumpTimer = null;
 $("set-pdump").onclick = async () => {
@@ -1612,7 +1645,7 @@ $("set-pdump").onclick = async () => {
     pdumpTimer = setTimeout(poll, 2000);
   }catch(e){ errToast(e); }
 };
-/* v0.7: remove the home-screen tile AND persist tile=0 (the payload
+/* remove the home-screen tile AND persist tile=0 (the payload
  * would reinstall the tile on the next start otherwise) */
 $("set-uninstall").onclick = async () => {
   if(!await confirmDlg(T("setUninstall"), T("setUninstallConfirm"))) return;
@@ -2175,7 +2208,10 @@ function renderTrophies(){
     const out = [];
     for(const t of list){
       const rec = byId[t.id] || { state: 0 };
-      const unlocked = rec.state !== 0;
+      /* console-canonical earned predicate (fake_sync_notes.md addendum 26):
+       * state bit0 = earned; 0x10 (touched-not-earned) renders locked on
+       * the 11.20 UI - the console bitmap never holds a bit for it */
+      const unlocked = (rec.state & 1) !== 0;
       if(filter === "locked" && unlocked) continue;
       if(filter === "unlocked" && !unlocked) continue;
       const m = tm[t.id] || {};
@@ -2354,7 +2390,7 @@ function showView(v){
  * 7 accountId flag. */
 let profEdit = false;      /* a slider is being dragged              */
 let profTimer = null;      /* 5 s refresh while the view is open     */
-/* v0.4.9: ids of profile inputs holding uncommitted user edits - the
+/* ids of profile inputs holding uncommitted user edits - the
  * 5 s poll must never overwrite them (it used to erase in-progress
  * edits and APPLY then re-sent the stale "old" values).  An input that
  * currently has focus is protected as well. */
@@ -2490,7 +2526,7 @@ function renderProfile(j){
     profStat(T("profProg"), e.prog + "%") +
     profStat(T("profTier"), profTierName(e.tier));
   if(!profEdit){
-    /* v0.4.9: profPut skips focused/dirty inputs (see profDirty) */
+    /* profPut skips focused/dirty inputs (see profDirty)         */
     profPut("p-lvl", e.lvl);   profPut("p-lvl-n", e.lvl);
     profPut("p-prog", e.prog); profPut("p-prog-n", e.prog);
     /* counts card: prefill the four inputs with the EFFECTIVE values -
@@ -2507,7 +2543,7 @@ function renderProfile(j){
     }
     const tslot = (j.slots || []).find(s => s.i === 2);
     /* skip while a wheel/key tier change is still settling - an older
-       state response must not rewind the wheel mid-spin; v0.7: also
+       state response must not rewind the wheel mid-spin; also
        skip while the wheel holds an uncommitted edit (Apply pending) */
     if(Date.now() - pTierTouched > 1500 && !pTierPending)
       pTierVal = (tslot && tslot.on) ? Math.max(0, Math.min(10, tslot.val | 0)) : 0;
@@ -2601,7 +2637,7 @@ function dlg(title, opts = {}){
       $("dlg-ts").value = "";
       dlgSyncDate("date");   /* keep both fields in sync from the start */
     } else if(opts.input){
-      /* v0.7: generic single-line text input (reuses the ts field);
+      /* generic single-line text input (reuses the ts field);
        * used by the memory dump dialog for the hex address */
       $("dlg-ts-row").classList.remove("hidden");
       $("dlg-ts-label").textContent = opts.inputLabel || "";
@@ -3004,7 +3040,7 @@ $("tab-ps4").onclick = () => showView("ps4");
 $("tab-profile").onclick = () => showView("profile");
 $("btn-ps4-scan").onclick = () => ps4Scan();
 /* ---- profile (fake engine) controls ---- */
-/* v0.7: edits stay LOCAL until their Apply button - no per-change POSTs
+/* edits stay LOCAL until their Apply button - no per-change POSTs
  * (the user asked for explicit Apply semantics).  profDirty keeps the
  * 5 s poll from overwriting uncommitted edits; pTierPending does the
  * same for the tier wheel. */
@@ -3064,7 +3100,7 @@ document.addEventListener("click", ev => {
 });
 $("btn-prof-lvl").onclick = () => {
   /* APPLY commits the typed level/progress - poll refresh resumes.
-   * 1.0.4: an empty level is "no fake level" (PSN levels start at 1) -
+   * an empty level is "no fake level" (PSN levels start at 1) -
    * revert the slot to the real value instead of enabling a level-0
    * fake (that crooked state once landed in config.json as
    * {on:true,val:0} and the engine now force-disables it at load). */

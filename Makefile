@@ -14,9 +14,8 @@ export LLVM_BINDIR
 
 BIN := trophy-info.elf
 BIN_AUTO := trophy-info-auto.elf
-# single-release convention (2026-11-19): everything is squashed into
-# v1.0.0 - the version is pinned, not derived from git describe
-BUILD_VERSION ?= 1.0.1
+# the version is pinned, not derived from git describe
+BUILD_VERSION ?= 1.0.2
 
 C_SRCS := src/ti_main.c
 C_SRCS += src/ti_websrv.c
@@ -29,6 +28,7 @@ C_SRCS += src/ti_power_guard.c
 C_SRCS += src/ti_app_installer.c
 C_SRCS += src/asset.c
 C_SRCS += src/ti_fake_mono.c
+C_SRCS += src/sdk_lock.c
 
 # auto variant: resident headless fake-engine runner (no web UI), for
 # the PLK autoload list - shares the engine object and the worker blob
@@ -36,6 +36,7 @@ C_SRCS += src/ti_fake_mono.c
 C_SRCS_AUTO := src/ti_auto_main.c
 C_SRCS_AUTO += src/ti_fake_mono.c
 C_SRCS_AUTO += src/ti_diag.c
+C_SRCS_AUTO += src/sdk_lock.c
 
 ASSETS := $(wildcard assets/*)
 GEN_SRCS := $(patsubst assets/%,gen/assets/%,$(ASSETS:=.c))

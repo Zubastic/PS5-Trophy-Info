@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 
 #include "asset.h"
 #include "ti_api.h"
@@ -33,6 +34,19 @@ static int             g_websrv_srvfd = -1;
 static pthread_mutex_t g_websrv_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile sig_atomic_t g_websrv_exit_requested = 0;
 static time_t          g_started_at = 0;
+/* liveness counters for the watchdog heartbeat (ti_main.c): accepted =
+ * successful accept()s, served = requests that reached dispatch.  A
+ * rising accepted with a frozen served means client threads die before
+ * dispatch; both frozen while clients connect means the accept loop or
+ * the dispatcher is wedged. */
+static volatile long   g_accepted = 0;
+static volatile long   g_served = 0;
+
+void
+ti_websrv_stats(long *accepted, long *served) {
+  if(accepted) *accepted = g_accepted;
+  if(served)   *served = g_served;
+}
 
 static const char *
 status_text(int status) {
@@ -430,6 +444,7 @@ client_thread(void *arg) {
   }
 
   dispatch_request(&req);
+  g_served++;
   free(req.body);
   free(buf);
   close(fd);
@@ -479,8 +494,23 @@ ti_websrv_listen(unsigned short port, ti_websrv_ready_cb_t ready_cb,
     if(fd < 0) {
       if(errno == EINTR) continue;
       if(g_websrv_exit_requested) break;
+      /* paced failure log: the first failure and roughly
+       * every 60th after that - a permanently broken accept used to be
+       * either silent or a log flood, neither of which diagnoses well */
+      static long accept_failures = 0;
+      if(accept_failures == 0 || (accept_failures % 60) == 0)
+        ti_log("websrv accept failed #%ld errno=%d", accept_failures + 1,
+               errno);
+      accept_failures++;
       continue;
     }
+    g_accepted++;
+
+    /* client socket timeout: a client that connects and
+     * never sends used to pin one detached thread per connection in
+     * recv() forever; 30s bounds the damage */
+    struct timeval cli_tv = {30, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &cli_tv, sizeof(cli_tv));
 
     int rcvbuf = CLIENT_RCVBUF_SIZE;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));

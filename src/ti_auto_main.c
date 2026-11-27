@@ -8,7 +8,7 @@
  * PLK autoload list: add it once and it starts with the console and
  * keeps the fake alive for the whole session.
  *
- * Coexistence (2026-11-17): the auto variant ALWAYS owns the host
+ * Coexistence: the auto variant ALWAYS owns the host
  * patches.  The full trophy-info.elf (web UI on :5911) detects a live
  * auto engine over /data/TrophyInfo/engine-auto.pid and demotes itself
  * to forward mode - its patchers idle and its web UI forwards profile
@@ -43,7 +43,7 @@ int
 main(void) {
   /* crash diagnostics: without the handlers a SIGSEGV in the engine
    * leaves nothing on disk - /data/TrophyInfo/logs/crash.log survives a
-   * reboot and is the only evidence left (audit 2026-11-14) */
+   * reboot and is the only evidence left (audit)            */
   ti_diag_init();
   ti_diag_install_signal_handlers();
   syscall(SYS_thr_set_name, -1, TI_AUTO_PAYLOAD_NAME);

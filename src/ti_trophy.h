@@ -15,8 +15,7 @@
  *
  * TRPTITLE.DAT is big-endian. The layout below is verified against
  * ShellCore 11.20 (SecurePageDataFile + np_trophy title data, IDB) and
- * 40 console dumps / 636 pages / 3732 records with zero mismatches
- * (see CHANGELOG 0.4.3):
+ * 40 console dumps / 636 pages / 3732 records with zero mismatches:
  *
  *   Physical file = 0x40 header + H pages of 0x420 bytes.
  *   The 0x40 header is two page-meta records:
@@ -142,7 +141,7 @@ typedef struct ti_record {
 typedef struct ti_progress {
   int          ok;                 /* TRPTITLE.DAT exists and was parsed */
   int          record_count;       /* accepted records */
-  int          unlocked_count;     /* records with state != 0 */
+  int          unlocked_count;     /* records with state bit0 (earned) */
   uint64_t     last_unlock_ts;     /* max valid timestamp across records */
   ti_record_t  records[TI_MAX_RECORDS];
 } ti_progress_t;

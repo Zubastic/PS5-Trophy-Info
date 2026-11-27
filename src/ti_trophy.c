@@ -17,6 +17,7 @@
 
 #include <ps5/kernel.h>
 
+#include "sdk_lock.h"
 #include "ti_diag.h"
 
 /* Not in <ps5/kernel.h>; same local declaration as ti_app_installer.c. */
@@ -599,18 +600,18 @@ ti_user_resolve(void) {
     return;
   }
 
-  if(kernel_dynlib_handle(-1, TI_USER_SERVICE_MODULE, &handle) != 0) {
+  if(ti_sdk_dynlib_handle(-1, TI_USER_SERVICE_MODULE, &handle) != 0) {
     int load_rc = sceKernelLoadStartModule(TI_USER_SERVICE_PATH, 0, NULL, 0,
                                            NULL, NULL);
     if(load_rc > 0) handle = (uint32_t)load_rc;
   }
   if(handle) {
     g_user_fg = (ti_user_fg_fn)(void *)
-        kernel_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_FG_USER);
+        ti_sdk_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_FG_USER);
     g_user_login_list = (ti_user_login_list_fn)(void *)
-        kernel_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_LOGIN_LIST);
+        ti_sdk_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_LOGIN_LIST);
     g_user_init = (ti_user_init_fn)(void *)
-        kernel_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_INIT);
+        ti_sdk_dynlib_resolve(-1, handle, TI_NID_USER_SERVICE_INIT);
   }
   g_user_state = g_user_login_list ? 1 : -1;
   if(logged != g_user_state) {
@@ -988,7 +989,9 @@ ti_progress_load(const char *npwr, ti_progress_t *out) {
     /* never expose out-of-range values as timestamps */
     if(r->ts1 && !tick_valid(r->ts1)) r->ts1 = 0;
     if(r->ts2 && !tick_valid(r->ts2)) r->ts2 = 0;
-    if(r->state != TI_STATE_LOCKED) {
+    if((r->state & 1u) != 0) { /* earned = state bit0 (console-canonical;
+      * the 11.20 bitmap/summary never counts a 0x10 touched-not-earned
+      * record - addendum 26) */
       out->unlocked_count++;
       uint64_t ts = r->ts1 ? r->ts1 : r->ts2;
       if(ts && tick_valid(ts) && ts > out->last_unlock_ts) {
@@ -1501,8 +1504,21 @@ ti_record_edit_ts(const char *npwr, int trophy_id, uint64_t ts_us) {
     return TI_ERR_TS; /* explicit valid date */
   }
 
-  return ti_record_write(npwr, trophy_id, target->state, target->flags,
-                         ts_us, 0);
+  /* Canonical organic earned shape (organic 11.20 unlock diff,
+   * fake_sync_notes.md addendum (8)): state bit0 = earned
+   * plus the 0x2000 account-bound flag.  Stamping a ts on a 0x10
+   * (unlocked-no-ts) record used to leave it in the no-ts shape the
+   * 11.20 UI renders as locked; the console then rewrote the record
+   * wholesale on the next real unlock, replacing the stamped ts. */
+  uint32_t state = target->state;
+  uint32_t flags = target->flags;
+  if(state == TI_STATE_UNLOCKED_NO_TS) {
+    state = TI_STATE_UNLOCKED;
+    ti_log("edit: no-ts record id=%d promoted to unlocked", trophy_id);
+  }
+  if((state & 1u) && !(flags & TI_FLAG_ACCOUNT))
+    flags = unlock_flags_for(target);
+  return ti_record_write(npwr, trophy_id, state, flags, ts_us, 0);
 }
 
 static int

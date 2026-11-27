@@ -38,6 +38,12 @@
  *  POST /api/ti/settings?tile=0|1    save the tile preference and apply
  *                                    it (1 installs the launcher,
  *                                    0 removes the installed tile)
+ *  POST ...?tileLang=0|1             switch the tile title language
+ *                                    (a change with the tile installed
+ *                                    forces a reinstall)
+ *  POST ...?tileSection=0|1          move the tile between the Games
+ *                                    section (0) and the programs menu
+ *                                    (1; forces a reinstall too)
  *  POST /api/ti/bakclean             delete every TRPTITLE.DAT.bak
  *                                    across all trophy homes
  *  POST /api/ti/uninstall            remove the home-screen tile and
@@ -1045,7 +1051,7 @@ trophy_long_arg(const http_request_t *req, const char *name, long def) {
 }
 
 /* coexistence forwarding helpers - bodies live below, next to the eng
- * proxies (2026-11-17): when the auto engine owns the host, profile
+ * proxies: when the auto engine owns the host, profile
  * control calls are sent to its control server instead of being
  * applied in this process */
 static int trophy_forward_request(const http_request_t *req, const char *route);
@@ -1131,6 +1137,9 @@ trophy_auto_request(const http_request_t *req) {
  * POST /api/ti/settings?tile=0|1   save the tile preference and apply
  *                             it right away (1 installs the launcher,
  *                             0 removes the installed tile)
+ * POST ...?tileLang=0|1       switch the tile title language
+ * POST ...?tileSection=0|1    move the tile between the Games section
+ *                             and the programs menu
  */
 static int
 settings_request(const http_request_t *req) {
@@ -1138,7 +1147,7 @@ settings_request(const http_request_t *req) {
     char tile[8];
     char tile_lang[8];
     int removed = 0;
-    /* v0.7: ?tileLang=0|1 switches the tile title language; a change
+    /* ?tileLang=0|1 switches the tile title language; a change
      * with the tile installed forces a reinstall */
     if(websrv_get_query_arg(req, "tileLang", tile_lang, sizeof(tile_lang))) {
       int en = (!strcmp(tile_lang, "1") || !strcasecmp(tile_lang, "true") ||
@@ -1147,11 +1156,37 @@ settings_request(const http_request_t *req) {
       if(ti_settings_set_tile_lang(en, &reinstalled) != 0) {
         return websrv_send_error_json(req->fd, 500, "tile reinstall failed");
       }
-      char body[160];
+      char body[192];
       int n = snprintf(body, sizeof(body),
                        "{\"ok\":true,\"tile\":%d,\"tileLang\":%d,"
-                       "\"installed\":%s,\"reinstalled\":%s}",
+                       "\"tileSection\":%d,\"installed\":%s,"
+                       "\"reinstalled\":%s}",
                        ti_settings_tile(), ti_settings_tile_lang(),
+                       ti_settings_tile_section(),
+                       ti_launcher_installed() ? "true" : "false",
+                       reinstalled ? "true" : "false");
+      return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
+    }
+    char tile_section[8];
+    /* ?tileSection=0|1 moves the tile between the Games section
+     * (0) and the programs menu (1); a change with the tile
+     * installed forces a reinstall */
+    if(websrv_get_query_arg(req, "tileSection", tile_section,
+                            sizeof(tile_section))) {
+      int apps = (!strcmp(tile_section, "1") ||
+                  !strcasecmp(tile_section, "true") ||
+                  !strcasecmp(tile_section, "on"));
+      int reinstalled = 0;
+      if(ti_settings_set_tile_section(apps, &reinstalled) != 0) {
+        return websrv_send_error_json(req->fd, 500, "tile reinstall failed");
+      }
+      char body[192];
+      int n = snprintf(body, sizeof(body),
+                       "{\"ok\":true,\"tile\":%d,\"tileLang\":%d,"
+                       "\"tileSection\":%d,\"installed\":%s,"
+                       "\"reinstalled\":%s}",
+                       ti_settings_tile(), ti_settings_tile_lang(),
+                       ti_settings_tile_section(),
                        ti_launcher_installed() ? "true" : "false",
                        reinstalled ? "true" : "false");
       return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
@@ -1162,11 +1197,12 @@ settings_request(const http_request_t *req) {
     int on = (!strcmp(tile, "1") || !strcasecmp(tile, "true") ||
              !strcasecmp(tile, "on"));
     ti_settings_set_tile(on, &removed);
-    char body[128];
+    char body[160];
     int n = snprintf(body, sizeof(body),
                      "{\"ok\":true,\"tile\":%d,\"tileLang\":%d,"
-                     "\"installed\":%s,\"removed\":%s}",
+                     "\"tileSection\":%d,\"installed\":%s,\"removed\":%s}",
                      ti_settings_tile(), ti_settings_tile_lang(),
+                     ti_settings_tile_section(),
                      ti_launcher_installed() ? "true" : "false",
                      removed ? "true" : "false");
     return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
@@ -1176,11 +1212,13 @@ settings_request(const http_request_t *req) {
   int count = 0;
   long bytes = 0;
   ti_bak_collect(0, &count, &bytes);
-  char body[192];
+  char body[224];
   int n = snprintf(body, sizeof(body),
                    "{\"ok\":true,\"tile\":%d,\"tileLang\":%d,"
-                   "\"installed\":%s,\"baks\":%d,\"bakBytes\":%ld}",
+                   "\"tileSection\":%d,\"installed\":%s,\"baks\":%d,"
+                   "\"bakBytes\":%ld}",
                    ti_settings_tile(), ti_settings_tile_lang(),
+                   ti_settings_tile_section(),
                    ti_launcher_installed() ? "true" : "false",
                    count, bytes);
   return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
@@ -1222,7 +1260,7 @@ uninstall_request(const http_request_t *req) {
   return websrv_send(req->fd, 200, "application/json", body, (size_t)n);
 }
 
-/* ------------------- engine diagnostics proxy (v0.7) ------------------- */
+/* ------------------- engine diagnostics proxy -------------------------- */
 
 /*
  * GET /api/ti/eng?path=/dmem&addr=HEX&len=N
@@ -1359,7 +1397,7 @@ engauto_proxy_request(const http_request_t *req) {
   return eng_proxy_common(req, kEngPortsAuto);
 }
 
-/* ------------- coexistence control forwarding (2026-11-17) ------------- */
+/* ------------- coexistence control forwarding -------------------------- */
 /* When the auto engine owns the host (ti_fake_forwarding()), the
  * in-process ti_fake_* setters would only edit THIS process's copy of
  * the profile - the auto engine is a separate process and would not

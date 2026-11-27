@@ -7,7 +7,9 @@
  * worker.ld).  The outside payload copyin's function pointers / flags /
  * fake values into it; the worker reads them on every getter call.
  * Logging: append-only buffer inside the same struct; the outside
- * tail-reads it via mdbg_copyout (ctl.log_pos tracks the write cursor).
+ * tail-reads it through the PTE-validated dmap walk (ctl.log_pos tracks
+ * the write cursor; the mdbg read memop is banned on the foreign path
+ * entirely).
  *
  * Layout is covered by fixed offset macros so both sides agree without
  * relying on struct packing.
@@ -19,12 +21,12 @@
 /* ---- blob layout constants (must match worker.ld) ------------------ */
 #define BLOB_ENTRY_SLOT   0x40UL   /* per-entry asm stub slot size       */
 #define CTL_BLOB_OFF      0x3000UL /* .ctl section offset inside blob
-                                     * (v4: was 0x2000 - the reader's
+                                     * (was 0x2000 - the reader's
                                      * rodata outgrew the old gap)       */
 #define BLOB_MAX_SIZE     0x6000UL /* install sanity cap                 */
 
 #define WORKER_MAGIC      0x31344B524F4D5457ULL /* "TWMORK41" LE-ish     */
-#define WORKER_VERSION    4 /* v4: thread entry (.thrent), reader v1,
+#define WORKER_VERSION    4 /* thread entry (.thrent), reader v1,
                            * MF_USLEEP slot 15, thr_cmd thr_cmd_done,
                            * map_ta/map_mono mirrors */
 
@@ -32,8 +34,8 @@
  * payload passes it to pthread_create via the ptrace stager */
 #define THREAD_ENTRY_OFF  0x200UL
 
-/* v3 layout ctl offset (still used only to DETECT a resident legacy blob
- * in the TA padding - the v3 ctl sat at blob+0x2000) */
+/* legacy layout ctl offset (still used only to DETECT a resident blob
+ * in the TA padding - it sat at blob+0x2000)         */
 #define LEGACY_CTL_BLOB_OFF 0x2000UL
 
 /* worker thread commands (CTL_THR_CMD -> worker copies to CTL_THR_DONE) */
@@ -59,8 +61,8 @@ enum mono_fn_idx {
     MF_CLASS_GET_FIELD_FROM_NAME,
     MF_RUNTIME_INVOKE,
     MF_THREAD_ATTACH,
-    MF_WALK_HEAP, /* slot 14: mono_gc_walk_heap (v3) */
-    MF_USLEEP,    /* slot 15: usleep from libkernel (v4, thread poll loop) */
+    MF_WALK_HEAP, /* slot 14: mono_gc_walk_heap      */
+    MF_USLEEP,    /* slot 15: usleep from libkernel (thread poll loop)     */
     MF_COUNT
 };
 
@@ -110,7 +112,7 @@ enum hook_ids {
 #define CTL_LOG_LEN     0x12CUL /* u32 = WORKER_LOG_LEN                */
 #define CTL_LOG_BUF     0x130UL /* char[WORKER_LOG_LEN]                */
 
-/* v4 thread-mode fields: live AFTER the log buffer, inside the .ctl
+/* thread-mode fields: live AFTER the log buffer, inside the .ctl
  * section (0x2000), so the blob footprint grows only by these bytes */
 #define CTL_THR_CMD     0x1940UL /* u32 outside -> worker thread         */
 #define CTL_THR_DONE    0x1944UL /* u32 worker echo                      */
@@ -123,7 +125,9 @@ enum hook_ids {
 #define CTL_SIZE        0x2000UL /* keep .ctl section this big          */
 
 /* Blob footprint inside the target: everything from blob base up to the
- * end of the v4 ctl fields (log ring + thread command words). */
-#define BLOB_FOOTPRINT  (CTL_BLOB_OFF + CTL_MAPMONO + 8) /* 0x3960 */
+ * end of the thread-mode ctl fields (log ring + thread command words).
+ * 0x3000 + 0x1958 + 8 = 0x4960 (the old "0x3960" comment predates the
+ * ctl move to 0x3000). */
+#define BLOB_FOOTPRINT  (CTL_BLOB_OFF + CTL_MAPMONO + 8) /* 0x4960 */
 
 #endif /* WORKER_CTL_H */

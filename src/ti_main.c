@@ -18,6 +18,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ti_app_installer.h"
@@ -40,6 +41,39 @@
 static void
 set_thread_name(void) {
   syscall(SYS_thr_set_name, -1, TROPHY_INFO_PAYLOAD_NAME);
+}
+
+/* Bug B heartbeat: one log line per minute with the
+ * process liveness facts.  A stalled engine/launcher/webserver is then
+ * visible from the log alone: a frozen heartbeat = the whole process
+ * is wedged; a frozen launcher-stage = that thread is stuck at the
+ * named step; frozen websrv counters = clients stop reaching dispatch.
+ * Detached and never joined - it lives as long as the process does. */
+static void *
+watchdog_thread(void *arg) {
+  (void)arg;
+  time_t t0 = time(NULL);
+  for(;;) {
+    sleep(60);
+    long accepted = 0, served = 0;
+    ti_websrv_stats(&accepted, &served);
+    ti_log("watchdog: alive %lds accepted=%ld served=%ld launcher-stage=%d",
+           (long)(time(NULL) - t0), accepted, served, ti_launcher_stage());
+  }
+  return NULL;
+}
+
+static void
+watchdog_start(void) {
+  pthread_t thr;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if(pthread_create(&thr, &attr, watchdog_thread, NULL) == 0)
+    pthread_detach(thr);
+  else
+    ti_log("watchdog thread FAILED to start (errno=%d)", errno);
+  pthread_attr_destroy(&attr);
 }
 
 static void
@@ -89,12 +123,13 @@ main(void) {
          TROPHY_INFO_PORT);
 
   ti_power_guard_start();
+  watchdog_start();
 
-  /* Pre-flight port probe (2026-11-17 fix): when another trophy-info.elf
+  /* Pre-flight port probe: when another trophy-info.elf
    * already serves :5911, the engine thread used to start anyway, arm
    * its caves in the host and only THEN the payload exited on the
    * listen failure - leaving LIVE caves behind without an engine
-   * (observed 2026-11-17: pid 127 armed everything, then hit the busy
+   * (observed: pid 127 armed everything, then hit the busy
    * port 5 times and exited).  Probe first - connect to loopback - and
    * exit BEFORE the engine starts when the port answers.  A connect
    * probe cannot hit the TIME_WAIT trap that makes a bind probe flaky. */

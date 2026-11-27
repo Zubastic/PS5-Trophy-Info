@@ -5,7 +5,7 @@
  * Runs inside the Trophy Info payload process and hosts the whole mono
  * pipeline as background threads:
  *   - host recon + worker install (merge caves, RN splices, cachefake),
- *   - the cachefake ticker (v5-b: cheap live-chain probe per tick, full
+ *   - the cachefake ticker (cheap live-chain probe per tick, full
  *     ring walk only on change - works entirely from outside),
  *   - the JWFAST patch-on-decrypt prober (NPXS40025/40013 offline gates),
  *   - the manual control HTTP server on :5917/:5918 for the full build
@@ -19,6 +19,7 @@
  * forwards profile control calls to that engine's control server and
  * this engine's patchers idle (see the ownership handover block below).
  *
+ *
  *   Stage 1 (recon, read-only):
  *     - classify processes hosting libmonosgen-2.0.sprx and
  *       Sce.Vsh.Np.TrophyAccessor.dll.sprx (expected BOTH = ShellUI);
@@ -27,32 +28,44 @@
  *     - anchor *(ta+0x103FA8) -> MonoClass dump + pointer-chased strings;
  *     - snapshot of known TA .bss statics.
  *
- *   Stage 2 (install, ptrace inject - OnionHEN scheme):
+ *   Stage 2 (install, dmap-only - no code is injected into
+ *   the host and no engine VA is published in a .bss slot):
  *     - the worker blob (freestanding, worker.ld layout) is EMBEDDED in
  *       this ELF (gen/worker_blob.c); load_worker_blob() copies it to a
- *       writable buffer and validates the entry slots - no disk file;
+ *       writable buffer and validates the entry slots - no disk file
+ *       (the blob's host-resident ctl/tick machinery is DORMANT in the
+ *       current build: blob_va is only set by the retired installer,
+ *       every consumer sits behind a !blob_va gate);
  *     - for every BOTH host:
- *         * swap own authid to PTRACE_AUTHID, PT_ATTACH (stops ShellUI;
- *           fails on dead/reaped pids - zombie writes are impossible),
- *         * remote mmap (RW) a fresh buffer via the target's syscall stub,
- *         * PT_IO-copy the blob in + verify, mprotect RWX (kernel helper),
- *         * init the ctl block (mono fntab via kernel_dynlib_dlsym, + the
- *           libkernel usleep slot for the worker poll loop),
- *         * write a tiny pthread_create stager, pt_call2 it: the process
- *           RESUMES while the stager spawns worker_thread_main (blob+0x200)
- *           on the live mono runtime, ends in int3 (SIGTRAP sync),
- *         * restore registers, PT_DETACH, restore authid.
- *     - NO .text patches, NO tick stubs, NO blob in the TA padding.
+ *         * arm IN-IMAGE with PTE-validated dmap writes: the mf/mf2
+ *           merge/producer seams, the SH pad/body entry detour (PARKED
+ *           by default - see sh_try_locked), the NE decrypt
+ *           seam, the cachefake chain;
+ *         * runtime ctl writes that still target the blob ring go
+ *           through a short PT_ATTACH + PT_IO copyin + PT_DETACH cycle
+ *           (ctl_write_pt) - a stopped-process write, not an injection
+ *           (see ptrace_inject.h).
  *
  *   Stage 3 (control, HTTP :5917 full / :5919 auto):
  *     GET /            <payload>.log (recon + live worker log)
  *     GET /thr?cmd=1   run reader v1 in the worker thread (mono-API:
  *                      assembly open, class probes, statics cross-check)
  *     GET /thr?cmd=2   ask the worker thread to exit
- *     GET /set?slot=N&v=V   v5 fake slots (0 lvl 1 prog 2 tier
+ *     GET /set?slot=N&v=V   fake slots (0 lvl 1 prog 2 tier
  *                           3 pt 4 gd 5 sv 6 br; 7 accountid flag,
  *                           on = v>=0; v<0 = off)
  *     GET /real?slot=N      turn slot N off
+ *     GET /hooks?v=0|1      kill-switch:
+ *                           0 = pure observer (no new installs/caves/
+ *                           entry detours; armed hooks stay live until
+ *                           /restore)
+ *     GET /wire?v=0|1       kill-switch: 0 =
+ *                           patches apply but the kstuff remote mlock
+ *                           is skipped
+ *     GET /sh?v=0|1         the SH pad/body entry detour:
+ *                           1 = arm (diagnostic counters
+ *                           only), 0 = parked default (armed hosts
+ *                           healed to stock on the next pass)
  *     GET /state            full state JSON (slots + real + eff + fwd)
  *     GET /dump?id=N        legacy dump cmd (blob hosts only)
  *     GET /restore          disarm: slots off + forget host
@@ -60,7 +73,7 @@
  *     GET /rescan           resume host scanning for 2 more minutes
  *                           (+ force-arms past the init-marker hold)
  *     GET /quit             stop the HTTP server (worker thread stays)
- *     GET /mem?addr&len     host read via mdbg (LIES for foreign pids)
+ *     GET /mem?addr&len     host read via the PTE-validated dmap walk
  *     GET /dmem?addr&len    host read via dmap walk (honest channel)
  *     GET /rnpsdec?in&out   decrypt a .ps.bundle via /dev/rnps ioctl
  *                           (0xC0105203) - plaintext copy to out
@@ -79,7 +92,7 @@
  *
  * A tail thread drains the worker's in-target log ring into the report.
  *
- * v5-b mode (default): NO ptrace, NO mmap, NO code/blob injection at all.
+ * Default mode: NO ptrace, NO mmap, NO code/blob injection at all.
  * The ticker thread inside THIS payload walks the live mono ObjectCache of
  * TrophyAccessor in ShellUI via dmap reads/writes
  *   *(ta+0x101C98) -> box -> CacheMgr -> +0x10 ObjectCache -> +0x28
@@ -89,7 +102,7 @@
  *   +0x28 level +0x2c progress +0x30 tier
  * so every downstream reader sees a consistent fake.  Level/progress/tier
  * are recomputed from the (possibly faked) trophy counts with the official
- * 2020 curve (bronze 15 / silver 30 / gold 90 / platinum 300 points).
+ * curve (bronze 15 / silver 30 / gold 90 / platinum 300 points).
  * install only VALIDATES the chain; a not-yet-built cache costs no attempt.
  *
  * Build: PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk make   (in PS5-Trophy-Info)
@@ -127,6 +140,7 @@
 #include "fake_offsets.h"
 #include "procio.h"
 #include "ptrace_inject.h"
+#include "sdk_lock.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                           */
@@ -141,7 +155,7 @@
 #define HTTP_PORT_AUTO_FALLBACK 5920
 #define HTTP_RECV_TIMEOUT_SEC 5 /* per-recv timeout: a silent client must
                                  * not park the single-threaded select
-                                 * loop (audit 2026-11-14) */
+                                 * loop (audit)            */
 
 /* ---- variant switch + coexistence mode ------------------------------ */
 /* ti_fake_set_variant(1) (called by the auto main before the engine
@@ -185,7 +199,7 @@ int ti_fake_forwarding(void) {
 #define SLACK_PROT_OFF     0xFC000UL       /* page-aligned mprotect base */
 #define SLACK_PROT_LEN     0x4000UL        /* whole padding range        */
 
-/* trophy_fake v3 block (conflict) */
+/* legacy trophy_fake block (conflict) */
 #define V3_BLK_OFF         0x108C00UL
 #define V3_MAGIC_U64       0x00334B4F4F485654ULL /* "TVHOOK3\0" LE       */
 
@@ -258,25 +272,9 @@ static const char *kMonoSyms[] = {
 };
 #define MONO_SYMS_N (sizeof(kMonoSyms) / sizeof(kMonoSyms[0]))
 
-/* mono fn table for the worker control block, in enum mono_fn_idx order */
-static const char *kMonoFns[MF_COUNT] = {
-    "mono_get_root_domain",                /* MF_GET_ROOT_DOMAIN          */
-    "mono_domain_get",                     /* MF_DOMAIN_GET               */
-    "mono_domain_assembly_open",           /* MF_DOMAIN_ASSEMBLY_OPEN     */
-    "mono_assembly_get_image",             /* MF_ASSEMBLY_GET_IMAGE       */
-    "mono_image_get_name",                 /* MF_IMAGE_GET_NAME           */
-    "mono_class_from_name",                /* MF_CLASS_FROM_NAME          */
-    "mono_object_get_class",               /* MF_OBJECT_GET_CLASS         */
-    "mono_class_get_name",                 /* MF_CLASS_GET_NAME           */
-    "mono_class_get_namespace",            /* MF_CLASS_GET_NAMESPACE      */
-    "mono_class_vtable",                   /* MF_CLASS_VTABLE             */
-    "mono_vtable_get_static_field_data",   /* MF_VTABLE_GET_STATIC_FIELD  */
-    "mono_class_get_field_from_name",      /* MF_CLASS_GET_FIELD_FROM_NAME*/
-    "mono_runtime_invoke",                 /* MF_RUNTIME_INVOKE           */
-    "mono_thread_attach",                  /* MF_THREAD_ATTACH            */
-    "mono_gc_walk_heap",                   /* MF_WALK_HEAP (slot 14)      */
-    NULL, /* slot 15 (MF_USLEEP): NOT mono - filled from libkernel dlsym */
-};
+/* (the kMonoFns ctl-fntab name table is gone with the retired inject -
+ * the enum mono_fn_idx in worker_ctl.h stays, mono_worker.c still owns
+ * the fntab semantics) */
 
 /* TrophyAccessor .bss statics known from the offline IDB (module-relative) */
 #define TA_OFF_CACHE_BOX_A   0x103F98ULL  /* CacheObj*  (response box)     */
@@ -285,7 +283,7 @@ static const char *kMonoFns[MF_COUNT] = {
 #define TA_OFF_STUB_TBL_A    0x103FC0ULL  /* StubTbl*   (dispatch static)  */
 #define TA_OFF_EXEC_BOX_0    0x103FE0ULL  /* first ExecBox_* cache slot    */
 
-/* ---- v5-b: live ObjectCache chain (round 15, IDB :13338) ------------ */
+/* ---- live ObjectCache chain (round 15, IDB :13338) ------------------ */
 /*   *(ta+0x101C98) = box (mono heap) -> *box = CacheMgr (size 0x20)
  *   *(mgr+0x10)     = ObjectCache (single instance, ctor @rva 0x9160)
  *   *(cache+0x28)   = sentinel CacheEntry; ring via Entry.Next (+0x20)
@@ -315,7 +313,7 @@ static const char *kMonoFns[MF_COUNT] = {
 #define CF_SLOT_BR           6
 #define CF_SLOTS             7
 
-/* modern PSN trophy economy (2020-10-07 blog; platinum 300 = user-fixed) */
+/* modern PSN trophy economy (PSN blog; platinum 300 = user-fixed)        */
 #define TROPHY_PTS_BRONZE    15
 #define TROPHY_PTS_SILVER    30
 #define TROPHY_PTS_GOLD      90
@@ -436,7 +434,7 @@ __attribute__((unused)) static int rd_u32(pid_t pid, uintptr_t addr,
 }
 
 /* ------------------------------------------------------------------ */
-/* Elevation (proven pattern, same as trophy_fake v3)                   */
+/* Elevation (proven pattern, same as the legacy payload)               */
 
 static const uint8_t k_full_caps[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                                         0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -446,16 +444,16 @@ static const uint64_t kAuthIds[] = {0x4801000000000013ULL,
                                     0x4800000000010003ULL};
 
 static uint64_t elevate(uint64_t *saved_authid) {
-  *saved_authid = kernel_get_ucred_authid(getpid());
+  *saved_authid = ti_sdk_get_ucred_authid(getpid());
   for (size_t i = 0; i < sizeof(kAuthIds) / sizeof(kAuthIds[0]); i++) {
-    if (kernel_set_ucred_authid(getpid(), kAuthIds[i]) != 0) {
+    if (ti_sdk_set_ucred_authid(getpid(), kAuthIds[i]) != 0) {
       plog("elevate: authid 0x%016" PRIx64 " failed (errno=%d)", kAuthIds[i],
            errno);
       continue;
     }
-    if (kernel_set_ucred_caps(getpid(), k_full_caps) != 0) {
+    if (ti_sdk_set_ucred_caps(getpid(), k_full_caps) != 0) {
       plog("elevate: caps failed (errno=%d)", errno);
-      kernel_set_ucred_authid(getpid(), *saved_authid);
+      ti_sdk_set_ucred_authid(getpid(), *saved_authid);
       continue;
     }
     plog("elevate: authid 0x%016" PRIx64 " -> 0x%016" PRIx64,
@@ -506,17 +504,17 @@ static int mdbg_self_test(void) {
 static size_t load_procs(pid_t *out_pids, size_t max) {
   size_t n = 0;
   unsigned long kaddr = 0;
-  if (kernel_copyout(KERNEL_ADDRESS_ALLPROC, &kaddr, sizeof(kaddr)) != 0) {
+  if (ti_sdk_copyout(KERNEL_ADDRESS_ALLPROC, &kaddr, sizeof(kaddr)) != 0) {
     plog("allproc head read failed errno=%d (%s)", errno, strerror(errno));
     return 0;
   }
   for (size_t guard = 0; kaddr && n < max && guard < 1024; guard++) {
     unsigned int pid = 0;
-    if (kernel_copyout(kaddr + PROC_OFF_PID, &pid, sizeof(pid)) == 0 &&
+    if (ti_sdk_copyout(kaddr + PROC_OFF_PID, &pid, sizeof(pid)) == 0 &&
         pid != 0 && pid < 0x00ffffff)
       out_pids[n++] = (pid_t)pid;
     unsigned long next = 0;
-    if (kernel_copyout(kaddr + PROC_OFF_NEXT, &next, sizeof(next)) != 0)
+    if (ti_sdk_copyout(kaddr + PROC_OFF_NEXT, &next, sizeof(next)) != 0)
       break;
     if (next == kaddr)
       break;
@@ -558,20 +556,20 @@ struct mono_host {
   uint64_t tick_addr[TICK_MAX];
   uint8_t tick_orig[TICK_MAX][11];
   size_t tick_len[TICK_MAX];
-  /* v5-b cachefake (no blob): resolved ObjectCache chain + last tick */
+  /* cachefake (no blob): resolved ObjectCache chain + last tick      */
   uint64_t cf_box, cf_mgr, cf_cache, cf_sent;
   int cf_entries, cf_patched;
   bool cf_chain_ok;
   bool cf_diag_done; /* first verbose chain diagnostic printed */
-  /* 0.5.2 init-marker latch: this host's ObjectCache was seen POPULATED
-   * at least once (the trophy app completed a record load).  0.7: the
+  /* init-marker latch: this host's ObjectCache was seen POPULATED
+   * at least once (the trophy app completed a record load).  The
    * populated dwell is removed - arming fires on the first populated
    * reading (or on a later PROPER-empty one, whichever comes first).
-   * First live run (2026-11-16): the ring NEVER reads empty across
+   * First live run: the ring NEVER reads empty across
    * several close/open cycles within 300+ s (entries survive the close
    * in ShellUI, or freed GC links still read sane). */
   bool cf_init_latched;
-  time_t cf_pop_since; /* retired with the 0.5.2 dwell clock (unused) */
+  time_t cf_pop_since; /* retired with the old dwell clock (unused)   */
   /* cheap-tick probe: live chain head + the level field of the first
    * cached record as the last full walk left them - the ticker re-reads
    * just these per tick and skips the ring walk while they hold */
@@ -586,7 +584,7 @@ struct mono_host {
    * 149-byte cave (TrophyAccessor slack) that copies Level/Progress/
    * Tier from the fake block into the merged UserRecord and, on the
    * slot-7 flag, stores the live-key AccountId string pointer
-   * (MERGE_ACC_PTR_OFF), so the v5-b cache fake (T2 object fields)
+   * (MERGE_ACC_PTR_OFF), so the cache fake (T2 object fields)
    * reaches the UI. */
   bool mf_ok;
   uint64_t mf_seam;   /* map_ta + RVA_UR_LOCALQ_LASTSTORE */
@@ -600,6 +598,12 @@ struct mono_host {
   bool mf2_ok;
   uint64_t mf2_seam;  /* map_ta + RVA_UR1_SEAM */
   uint8_t mf2_orig[6]; /* displaced store + r15 reload bytes */
+  /* NOTE: the arm went in while the kstuff gateway was down (unwired
+   * boot arm - the record load had already made the pages resident and
+   * the first UI query could not wait for the gateway).  The wd
+   * upgrade pass wires the pages the moment the gateway rises. */
+  bool mf_unwired;
+  bool mf2_unwired;
   /* cave #3: RN GetUserRecord catch hijack - the mono state machine's
    * catch swallows native errors (JS promise rejects, UI shows "-");
    * the E9 reroutes into a TA-padding cave that feeds the published
@@ -634,63 +638,125 @@ struct mono_host {
    * target 0=lib absent, 1=offline stub present, 2=native/patch failed,
    * 3=unexpected prologue */
   uint8_t isa_state[2];
-  /* 0.6 slot-hook (PLT redirect at the GetOrCreate funnels): the stubs
-   * live in the TA .text RX tail (SH_UR_CODE_OFF / SH_TR_CODE_OFF),
-   * read enable + the fake image from SH_BLK_OFF and call the original
-   * body through SH_ORIG_*.  The engine only flips enable + mirrors the
-   * effective fake values; the slots stay redirected until sh_restore.
-   * Null result / klass mismatch / enable=0 = transparent passthrough. */
-  bool sh_ok;              /* block initialized, stubs written & verified */
-  bool sh_armed[2];        /* [0]=UR, [1]=TR slot redirected              */
-  uint64_t sh_orig[2];     /* saved slot values (restore)                 */
-  int32_t sh_cur[CF_SLOTS]; /* fake image currently in the block          */
-  bool sh_en_cur[2];       /* enable dwords currently written             */
+  /* WIRE GUARD: fn VA whose page this engine WIRED pre-residency, so
+   * kstuff's fault-in mdbg read (userland_copyin) can never hit it
+   * non-resident - the borrow kill-chain (Дополнение 15/17) needs a
+   * not-resident page to sleep inside the borrowed context.  0 = not
+   * guarded; re-resolved every cf tick, dropped on lib unload. */
+  uint64_t isa_guard_va[2];
+  /* consecutive ticks a guarded lib's handle has been gone -
+   * the teardown dehook waits for a two-tick confirmation so a one-tick
+   * resolver hiccup never unhooks a healthy host */
+  int isa_gone_runs[2];
+  /* SH ENTRY DETOUR at the GetOrCreate
+   * funnels: the .bss slots keep the STOCK loader-written body VAs
+   * forever; the hook is a 2-byte jmp (EB F2) at each body entry into
+   * the alignment NOPs DIRECTLY in front of the body (sh_stub_va[] =
+   * body - 12, the body's own hot page), which runs the displaced
+   * push rbp, bumps SH_CNT_* and jumps back to body+1.  The engine
+   * writes the 2-byte entry patch and the 12-byte stub (stock bytes
+   * saved in sh_entry_stock) and reads the counters; the slots are
+   * healed back to stock if an older engine generation left them
+   * pointed at a retired stub, and a stale E9-entry is healed
+   * from its RX-tail cave. */
+  bool sh_ok;              /* block initialized, detour bodies written   */
+  bool sh_block_zeroed;    /* the SH data block neutralized this host    */
+  bool sh_armed[2];        /* [0]=UR, [1]=TR entry detoured              */
+  uint64_t sh_orig[2];     /* stock body VAs (= the stock slot values)   */
   uint32_t sh_cnt_seen[2]; /* last logged activation counters (dedup)     */
   bool sh_sig_logged;      /* one-shot: thunk signature mismatch          */
   bool sh_wait_logged;     /* one-shot: slot not resolved yet             */
-  /* cave watchdog (2026-11-19, retargeted 2026-11-22): wd_x_run[0] = TA
-   * RX code page 0x75000 (stubs+caves), [1] = NE RX code page 0x5F000,
-   * [2] = legacy TA RW page 0xFF000 (only watched while the /rnarm RN
-   * caves are armed there) - consecutive RWX re-assert runs (0 = page
-   * fine); wd_b_run = consecutive byte-drift restores over any watched
+  bool sh_pin_wait_logged; /* one-shot: pad pin deferred (retry)          */
+  /* teardown detector: consecutive wd ticks whose armed-slot read
+   * came back unreadable - the module mapping is going/gone (see
+   * teardown_dehook_locked) */
+  int sh_unread[2];
+  /* (fix A): after a teardown dehook the host STAYS hooked and
+   * waits for the module reload here - the wd rehook loop polls for a
+   * fresh handle/base on its own cadence (ta_rearm_wait = ticks left
+   * until the next poll).  Scan windows are closed in steady state, so
+   * this loop is the only driver that can re-arm without a ShellUI
+   * restart. */
+  bool ta_rearm;
+  int ta_rearm_wait;
+  /* wire cache: pages already pinned for this host */
+#define WIRE_MAX 16
+  uint64_t wire_va[WIRE_MAX];
+  uint32_t wire_len[WIRE_MAX];
+  unsigned wire_n;    /* cached wired regions                    */
+  unsigned wire_fail; /* consecutive mlock failures (log pacing) */
+  /* per-host emitted images: stashed for the wd byte watches (the
+   * disp32s are computed from runtime mapbases) */
+  uint64_t sh_stub_va[2];  /* UR/TR pad stub VA (body - 12, hot page)  */
+  uint8_t sh_entry_stock[2][2];  /* stock entry bytes before the EB F2 */
+  uint8_t sh_entry_jmp[2][2];    /* the EB F2 we installed (wd ref)    */
+  uint8_t sh_ur_img[SH_STUB_LEN];  /* the 12B pad stub (wd reference)  */
+  uint8_t sh_tr_img[SH_STUB_LEN];
+  bool mf_img_ok;          /* mf_img built (wd watch gate)              */
+  bool mf2_img_ok;
+  uint8_t mf_img[MERGE_CAVE_LEN];
+  uint8_t mf2_img[UR1_CAVE_LEN];
+  /* cave watchdog: wd_x_run[2] = legacy TA RW page 0xFF000 (only
+   * watched while the /rnarm RN caves are armed there - a real RWX
+   * re-assert guard; idx 0/1 were the cave-home pages, retired with
+   * it).  wd_b_run = consecutive byte-drift restores over any watched
    * region.  Both rate-limit their logging (first + every 100th). */
   unsigned wd_x_run[3];
   unsigned wd_b_run;
+  unsigned wd_b_unread; /* consecutive unreadable wd regions (log pacing) */
   /* first-call fake: capped hold-time early-arm retries (seam that
    * keeps mismatching must not log 10 lines/s for the whole hold) */
   unsigned early_tries;
+  bool early_unread; /* last mf/mf2 attempt hit an unreadable seam (the
+                      * cap must not burn on demand-paging misses) */
+  /* dedicated log pacing for the "seam unreadable" lines - the refunded
+   * early_tries oscillate around 1, so an early_tries-based condition
+   * would fire every tick (46 s of 10 lines/s in the crash #9 log) */
+  unsigned mf_wait;
+  unsigned mf2_wait;
+  /* installed seam patch bytes (wd reference; runtime-computed E9
+   * displacements, so they cannot be static like the cave arrays) */
+  uint8_t mf_jmp[5];
+  uint8_t mf2_jmp[5];
   char note[128];
 };
 
 static struct mono_host g_hosts[MAX_PROBE_HOSTS];
 static size_t g_nhosts;
 static pthread_mutex_t g_hosts_mtx = PTHREAD_MUTEX_INITIALIZER;
+/* serializes EVERY ptrace cycle (ctl_write_pt).  The
+ * earlier crash lost an ne-caves re-arm to a ptrace attach
+ * failure - a collision with the engine's own ptrace activity (ctl
+ * write or JMPATCH window); a mutex removes the race class instead of
+ * retrying through it.  Lock order: g_hosts_mtx -> g_pt_mtx (never the
+ * reverse: nothing under g_pt_mtx takes g_hosts_mtx). */
+static pthread_mutex_t g_pt_mtx = PTHREAD_MUTEX_INITIALIZER;
 static volatile bool g_http_run = true;
 static volatile time_t g_scan_end;
 static bool g_notify_installed;
 static uint32_t g_dump_seq = 1;
-/* /ccdump diff workflow (2026-11-18): wall-clock of the last control
+/* /ccdump diff workflow: wall-clock of the last control
  * command (/set //calc //real //restore) and of the last SUCCESSFUL
  * guarded heap write - every dump prints their age so the S1/S2
  * snapshots can be correlated with the Apply moment */
 static volatile time_t g_cc_last_cmd;
 static volatile time_t g_cc_last_write;
 
-/* ---- 0.5.2 primary-initialization hold (event marker, not a timer) ----- */
-/* Empirical rule (2026-11-16 A/B tests, fw 11.20): kstuff ALONE on boot
+/* ---- primary-initialization hold (event marker, not a timer) ----------- */
+/* Empirical rule (A/B tests, fw 11.20): kstuff ALONE on boot
  * works - its IsServerAvailable stub sitting before the first trophy
  * initialization is harmless (the offline TitleScreen opens fine) - while
  * THIS engine arming its value patchers (mf/mf2 caves, cachefake, HBC/NE
  * gates) before that first initialization breaks every trophy open for
- * the whole ShellUI session.  The 0.5.1 timer grace also proved harmful
+ * the whole ShellUI session.  The old timer grace also proved harmful
  * in its other half: stripping kstuff's premature stub back to native
  * sent both trophy opens to TitleOnlineScreen (offline error), so the
  * strip is gone entirely and the stub stays kstuff's business.
- * 0.5.2: every automatic patcher of this engine holds until the cf
+ * Every automatic patcher of this engine holds until the cf
  * ticker's read-only chain probe completes the init marker: the
  * ObjectCache is seen POPULATED (it starts empty on boot and is
  * only filled by the trophy app's own record load - the hub never fills
- * it, verified 2026-11-16), then ARM.  0.7: the 8s dwell of 0.5.2 is
+ * it, verified live), then ARM.  The 8s dwell is
  * removed - arming happens on the first populated probe (by the time
  * the cache reads populated the load is post-init, the same regime as
  * the proven manual /rescan flow), or immediately if the cache is ever
@@ -699,15 +765,33 @@ static volatile time_t g_cc_last_write;
  * exactly the safe outcome.  A manual GET /rescan force-arms - explicit
  * operator consent.  Scanning/probing continues while held. */
 
-/* retired with the 0.5.2 dwell: kept only as a documentation marker -
+/* retired with the old dwell: kept only as a documentation marker -
  * arming is now on the first populated probe (see the block above) */
 #define CF_INIT_DWELL_SEC 8
 
 static volatile bool g_isa_want;       /* config "isa" (default off)     */
+/* kill-switches (config "hooks"/"wire", default on) - the bisect
+ * ladder for the crash classes:
+ *   hooks=0 -> the engine is a pure observer: no install, no caves,
+ *              no slot hooks, no ISA stub (scans/probes/HTTP only);
+ *              already-armed hooks are NOT torn down (that is /restore).
+ *   wire=0  -> every patch still applies but the kstuff remote mlock is
+ *              skipped (legacy residency behavior).    */
+static volatile bool g_hooks_want = true;
+static volatile bool g_wire_want = true;
+/* The SH pad/body detour is PARKED by default.  Death trio
+ * #18/#20/#21 : three boots, three mitigation generations,
+ * si_addr always TA+0x33035 = pad+1 - the last one WITH the pad page
+ * "wired" 12s earlier, i.e. the kstuff-gate mlock is either a placebo
+ * or makes the entry hostile to the kernel's proxied-memop copyin.
+ * The hook carries ONLY diagnostic counters ("counters are the only
+ * state") - the fake values come from mf/mf2/cf/rn, which stay live.
+ * Config "sh":true (or GET /sh?v=1) re-enables it for diagnostics. */
+static volatile bool g_sh_want = false;
 static volatile bool g_init_seen;      /* init marker seen (or /rescan)  */
 
 static bool patches_allowed(void) {
-  /* coexistence (2026-11-17): g_fwd_mode = the auto engine owns the
+  /* coexistence: g_fwd_mode = the auto engine owns the
    * host - every patcher of this engine stays idle (the web UI
    * forwards control calls to the auto engine instead); promote
    * re-arms them */
@@ -717,11 +801,11 @@ static bool patches_allowed(void) {
 static int module_handle(pid_t pid, const char *n1, const char *n2,
                          uint32_t *out) {
   uint32_t h = 0;
-  if (kernel_dynlib_handle(pid, n1, &h) == 0 && h != 0) {
+  if (ti_sdk_dynlib_handle(pid, n1, &h) == 0 && h != 0) {
     *out = h;
     return 0;
   }
-  if (n2 && kernel_dynlib_handle(pid, n2, &h) == 0 && h != 0) {
+  if (n2 && ti_sdk_dynlib_handle(pid, n2, &h) == 0 && h != 0) {
     *out = h;
     return 0;
   }
@@ -757,7 +841,7 @@ static void probe_dlsyms(const struct mono_host *h) {
   plogf("== dlsym table (libmonosgen) ==");
   for (size_t i = 0; i < MONO_SYMS_N; i++) {
     errno = 0;
-    intptr_t a = kernel_dynlib_dlsym(h->pid, h->h_mono, kMonoSyms[i]);
+    intptr_t a = ti_sdk_dynlib_dlsym(h->pid, h->h_mono, kMonoSyms[i]);
     if (a > 0) {
       plogf("  OK   %-34s @0x%012" PRIx64 " rva 0x%08" PRIx64, kMonoSyms[i],
             (uint64_t)a, (uint64_t)(a - (intptr_t)h->map_mono));
@@ -791,7 +875,7 @@ static int parse_rip_rel(pid_t pid, uint64_t fn, uint64_t *out_global,
 
 static void probe_root_domain(const struct mono_host *h) {
   uint64_t addr =
-      (uint64_t)kernel_dynlib_dlsym(h->pid, h->h_mono, "mono_get_root_domain");
+      (uint64_t)ti_sdk_dynlib_dlsym(h->pid, h->h_mono, "mono_get_root_domain");
   if (addr == 0) {
     plog("root domain: mono_get_root_domain not resolvable");
     return;
@@ -906,7 +990,7 @@ static void probe_host(struct mono_host *h) {
   plog("== HOST pid=%d ==", h->pid);
   if (h->h_mono) {
     errno = 0;
-    intptr_t m = kernel_dynlib_mapbase_addr(h->pid, h->h_mono);
+    intptr_t m = ti_sdk_dynlib_mapbase_addr(h->pid, h->h_mono);
     if (m > 0) {
       h->map_mono = (uint64_t)m;
       plogf("  mapbase(mono)=0x%012" PRIx64, h->map_mono);
@@ -918,13 +1002,19 @@ static void probe_host(struct mono_host *h) {
   }
   if (h->h_ta) {
     errno = 0;
-    intptr_t t = kernel_dynlib_mapbase_addr(h->pid, h->h_ta);
+    intptr_t t = ti_sdk_dynlib_mapbase_addr(h->pid, h->h_ta);
     if (t > 0) {
       h->map_ta = (uint64_t)t;
       plogf("  mapbase(ta)  =0x%012" PRIx64, h->map_ta);
       probe_ta_anchors(h);
     } else {
       plogf("  mapbase(ta) FAILED errno=%d", errno);
+      /* without a base the host can never arm (try_installs would
+       * write at VA ~0), and scan_pass only re-probes when a handle is
+       * (re)acquired - drop the handle so the next scan retries the
+       * lookup instead of leaving the host inert forever */
+      if (h->map_ta == 0)
+        h->h_ta = 0;
     }
   }
   h->probed = true;
@@ -949,7 +1039,7 @@ static void scan_pass_locked(void) {
       /* JWFAST may mark a host dead on repeated ctx failures while the
        * proc itself is alive, and the prune below only ever SETS dead -
        * without this re-probe a false dead verdict would blind the
-       * engine forever (audit 2026-11-14).  A genuinely stale vmspace
+       * engine forever (audit).  A genuinely stale vmspace
        * still fails host_sane here, so zombies stay dead. */
       if (h->dead && h->map_mono && host_sane(h)) {
         h->dead = false;
@@ -982,7 +1072,7 @@ static void scan_pass_locked(void) {
       /* table full: recycle a dead slot - a crashed/restaged ShellUI
        * gets a NEW pid every time, so without recycling 8 restarts
        * would blind the engine until the payload itself restarts
-       * (audit 2026-11-14).  Dead slots with a still-listed pid were
+       * (audit).  Dead slots with a still-listed pid were
        * resurrected above, so only truly gone hosts are recycled. */
       size_t slot = g_nhosts;
       for (size_t k = 0; k < g_nhosts; k++) {
@@ -1126,16 +1216,6 @@ static const struct hook_desc kHooks[HK_COUNT] = {
     {RVA_WEBAPI_EXECUTE, kOrigWebApiExec, 8, "WebApi.Execute(tramp)"},
 };
 
-/* E9 rel32 into blob+0x40*slot; module-relative (mapbase cancels out),
- * identical bytes on every host.  (legacy v3 blob-entry mode) */
-__attribute__((unused)) static void hook_patch_bytes(int slot, uint64_t rva,
-                                                     uint8_t out[5]) {
-  int64_t rel = (int64_t)(BSS_SLACK_OFF + BLOB_ENTRY_SLOT * (uint64_t)slot) -
-                ((int64_t)rva + 5);
-  out[0] = 0xE9;
-  memcpy(out + 1, &rel, sizeof(int32_t));
-}
-
 /* ------------------------------------------------------------------ */
 /* Stage 2: control block IO                                            */
 
@@ -1172,14 +1252,17 @@ static int ctl_write_u64(const struct mono_host *h, uint64_t off,
  * the dmap WRITE path is banned after two system crashes that both
  * followed dmap ctl writes (wrong-paddr suspicion -> random physical
  * pages corrupted).  Call with g_hosts_mtx held.
- * v4.6: every failure is LOGGED - the frozen-UI round had all runtime
+ * Every failure is LOGGED - the frozen-UI round had all runtime
  * writes failing silently (attach/copyin - unknown which), the status
- * kept showing stale zeros and we were blind. */
-static int ctl_write_pt(struct mono_host *h, uint64_t off, const void *buf,
-                        size_t len) {
-  uint64_t saved = kernel_get_ucred_authid(getpid());
+ * kept showing stale zeros and we were blind.
+ * The ptrace cycle itself is serialized by g_pt_mtx (wrapper
+ * below) - concurrent attach attempts from the engine's own paths
+ * collide with ESRCH and lose re-arms (an earlier verdict).           */
+static int ctl_write_pt_locked(struct mono_host *h, uint64_t off,
+                               const void *buf, size_t len) {
+  uint64_t saved = ti_sdk_get_ucred_authid(getpid());
   int rc = -1;
-  if (kernel_set_ucred_authid(getpid(), PTRACE_AUTHID) != 0) {
+  if (ti_sdk_set_ucred_authid(getpid(), PTRACE_AUTHID) != 0) {
     plog("  ctl_write_pt: elevate failed errno=%d", errno);
     return -1;
   }
@@ -1197,7 +1280,16 @@ static int ctl_write_pt(struct mono_host *h, uint64_t off, const void *buf,
     plog("  ctl_write_pt: attach failed errno=%d (off=0x%" PRIx64 ")", errno,
          off);
   }
-  kernel_set_ucred_authid(getpid(), saved);
+  ti_sdk_set_ucred_authid(getpid(), saved);
+  return rc;
+}
+
+/* g_pt_mtx wrapper - see the lock-order note at the definition */
+static int ctl_write_pt(struct mono_host *h, uint64_t off, const void *buf,
+                        size_t len) {
+  pthread_mutex_lock(&g_pt_mtx);
+  int rc = ctl_write_pt_locked(h, off, buf, len);
+  pthread_mutex_unlock(&g_pt_mtx);
   return rc;
 }
 
@@ -1214,7 +1306,7 @@ __attribute__((unused)) static int ctl_write_i32_pt(struct mono_host *h,
 /* ------------------------------------------------------------------ */
 /* Stage 2: install / refresh / restore                                 */
 
-/* legacy blob-install helpers (v3/v4 blob placement verification) */
+/* legacy blob-install helpers (blob placement verification)       */
 __attribute__((unused)) static bool range_zero(const struct mono_host *h,
                                                uint64_t va, size_t len,
                                                uint64_t *bad_off, int *err) {
@@ -1326,6 +1418,14 @@ static int tick_parse_prologue(const uint8_t *b, size_t avail, size_t *len,
   return -1;
 }
 
+/* wire helpers (defined in the install block below): every page
+ * that hosts engine code/data or carries a seam is WIRED (kstuff remote
+ * mlock) before any byte is written - the legacy tick stub uses them
+ * too. */
+static bool kstuff_ready(void);
+static bool host_wire_locked(struct mono_host *h, uint64_t va, size_t len,
+                             const char *tag);
+
 /* write the synthetic stub for one wrapped function.  plen/rip_fix
  * describe the prologue in `pro`.  `prefixed` = pro came from a resident
  * stub (rerun): a rip-relative disp32 in it is ALREADY adjusted for this
@@ -1414,8 +1514,13 @@ static int tick_make_stub(struct mono_host *h, uint64_t addr, uint8_t *pro,
   uint8_t patch[5];
   patch[0] = 0xE9;
   memcpy(patch + 1, &trel, sizeof(int32_t));
+  /* wire the seam page BEFORE the patch write - a dropped clean
+   * file page re-faults the stock prologue (silent unhook, the
+   * earlier verdicts); the mlock makes that impossible    */
+  if (!host_wire_locked(h, addr, sizeof(patch), "tick seam"))
+    return -1;
   errno = 0;
-  if (kernel_mprotect(h->pid, (intptr_t)(addr & ~0xFFFULL), 0x2000, 7) != 0)
+  if (ti_sdk_mprotect(h->pid, (intptr_t)(addr & ~0xFFFULL), 0x2000, 7) != 0)
     return -1;
   uint8_t cur[5];
   bool already = (rd_mem(h->pid, addr, cur, sizeof(cur)) == 0 &&
@@ -1423,7 +1528,7 @@ static int tick_make_stub(struct mono_host *h, uint64_t addr, uint8_t *pro,
   if (!already) {
     errno = 0;
     if (wr_mem(h->pid, addr, patch, sizeof(patch)) != 0) {
-      kernel_mprotect(h->pid, (intptr_t)(addr & ~0xFFFULL), 0x2000, 5);
+      ti_sdk_mprotect(h->pid, (intptr_t)(addr & ~0xFFFULL), 0x2000, 5);
       return -1;
     }
   }
@@ -1431,7 +1536,7 @@ static int tick_make_stub(struct mono_host *h, uint64_t addr, uint8_t *pro,
   if (rd_mem(h->pid, addr, cur, sizeof(cur)) == 0 &&
       memcmp(cur, patch, sizeof(patch)) == 0)
     rc = 0;
-  kernel_mprotect(h->pid, (intptr_t)(addr & ~0xFFFULL), 0x2000, 5); /* R|X */
+  ti_sdk_mprotect(h->pid, (intptr_t)(addr & ~0xFFFULL), 0x2000, 5); /* R|X */
   if (rc == 0) {
     ctl_write_u64(h, CTL_SELF + (uint64_t)HK_TICK * 8, resume);
     h->tick_addr[slot] = addr;
@@ -1455,7 +1560,7 @@ static int tick_make_stub(struct mono_host *h, uint64_t addr, uint8_t *pro,
   return rc;
 }
 
-/* legacy v4 tick-stub installer (requires the blob + tick machinery) */
+/* legacy tick-stub installer (requires the blob + tick machinery)    */
 __attribute__((unused)) static void install_tick_locked(struct mono_host *h) {
   const uint64_t blob_va = h->blob_va;
   bool slot_used[TICK_MAX];
@@ -1473,7 +1578,7 @@ __attribute__((unused)) static void install_tick_locked(struct mono_host *h) {
        c++) {
     const char *sym = kTickCandidates[c];
     errno = 0;
-    intptr_t a = kernel_dynlib_dlsym(h->pid, h->h_mono, sym);
+    intptr_t a = ti_sdk_dynlib_dlsym(h->pid, h->h_mono, sym);
     if (a <= 0) {
       plogf("  tick MISS %s (errno=%d)", sym, errno);
       continue;
@@ -1571,60 +1676,9 @@ __attribute__((unused)) static void install_tick_locked(struct mono_host *h) {
     plog("  tick: no candidate installed (worker has no exec channel)");
 }
 
-/* libkernel helpers needed for the inject: the getpid wrapper (whose
- * +0xa is the generic remote-syscall stub, OnionHEN scheme), pthread_create
- * (spawn the worker thread) and usleep for the worker's poll loop (goes
- * into ctl fntab[MF_USLEEP]).  Resolved by symbol name through
- * kernel_dynlib_dlsym like the mono table. */
-static bool host_sane(const struct mono_host *h); /* fwd: zombie filter */
-
-/* per-symbol name candidates resolved on the libkernel_sys handle:
- *   [0] getpid  - its wrapper+0xa is the GENERIC remote-syscall stub on
- *                 PS5 (OnionHEN pt_syscall does exactly this); the plain
- *                 "syscall" symbol is NOT exported on FW 11.x (live-proven)
- *   [1] pthread API - BSD pthread_create FIRST: 4 args, attr=NULL safe,
- *                 exactly what the OnionHEN injector resolves (v4.0 used
- *                 scePthreadCreate - the 5-arg variant whose 5th arg
- *                 (name) arrived as register garbage; worker never
- *                 appeared).  scePthreadCreate stays as fallback; the
- *                 stager zeroes r8 for it.
- *   [2] usleep  - plain name (live-proven)
- * Each symbol resolves independently; the second candidate is the literal
- * crypto-mangled/plain alternative in case one name misses. */
-static const char *const kLkCands[3][2] = {
-    {"getpid", "HoLVWNanBBc"},
-    {"pthread_create", "scePthreadCreate"},
-    {"usleep", NULL},
-};
-
-/* resolve all three helpers on one dynlib handle; verbose logs misses */
-static bool lk_resolve_on(pid_t pid, int h, intptr_t out[3], bool verbose) {
-  bool ok = true;
-  for (int i = 0; i < 3; i++) {
-    out[i] = 0;
-    for (int c = 0; kLkCands[i][c]; c++) {
-      errno = 0;
-      intptr_t a = kernel_dynlib_dlsym(pid, h, kLkCands[i][c]);
-      if (a > 0) {
-        out[i] = a;
-        break;
-      }
-    }
-    if (out[i] <= 0) {
-      ok = false;
-      if (verbose)
-        plog("  MISS libkernel %s (hk=%d)", kLkCands[i][0], h);
-    }
-  }
-  return ok;
-}
-
 /* NineS-style remote module enumeration: on this FW the dynlib syscalls
  * take a REMOTE pid as their first argument (OnionHEN libonion_proc does
  * exactly this from an outside process). */
-#ifndef SYS_dl_get_list
-#define SYS_dl_get_list 0x217
-#endif
 #ifndef SYS_dl_get_info_2
 #define SYS_dl_get_info_2 0x2cd
 #endif
@@ -1661,395 +1715,309 @@ typedef struct {
   uint64_t sdk_version;
 } lk_module_info_t;
 
-/* try to find libkernel in the target and resolve the three helpers;
- * returns the handle or 0.
- *
- * 1. exact lookup by module name - "libkernel_sys.sprx" is the name
- *    OnionHEN resolves on ShellUI (get_module_handle).
- * 2. enumerate the target's module list (NineS scheme), pick every
- *    "libkernel*" module and try a by-name dlsym on each (the same
- *    hashing mechanism that resolved the plain mono names).  The first
- *    install attempt dumps the whole module list into the log.
- * NB: dl_get_list may return non-zero on SUCCESS - only num_handles
- *     tells the truth (OnionHEN ignores the return value entirely). */
-static int find_libkernel_syms(pid_t pid, intptr_t out[3]) {
-  static bool modules_dumped = false;
-  static uint64_t hbuf[512];
-  static const char *const lnames[] = {"libkernel_sys.sprx", "libkernel.sprx",
-                                       "libkernel_web.sprx"};
-  intptr_t tmp[3];
-  size_t num = 0;
+/* stock seam bytes, file-scope: the installers compare the live seam
+ * against these, the wd rehook writes them back after a dropped seam
+ * page re-faults stock, and the adopt paths probe them when healing a
+ * seam left by an older engine run (including the retired cave home) */
+static const uint8_t k_mf_seam_stock[5] = {0x41, 0x89, 0x44, 0x24, 0x24};
+static const uint8_t k_mf2_seam_stock[6] = {0x89, 0x48, 0x24, 0x4c, 0x8b, 0xf8};
+static const uint8_t k_ne_seam_stock[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
 
-  for (size_t i = 0; i < sizeof(lnames) / sizeof(lnames[0]); i++) {
-    uint32_t h = 0;
-    if (kernel_dynlib_handle(pid, lnames[i], &h) == 0 && h != 0) {
-      if (lk_resolve_on(pid, (int)h, tmp, true)) {
-        memcpy(out, tmp, sizeof(tmp));
-        plog("  libkernel handle=0x%x (%s, by module name)", h, lnames[i]);
-        return (int)h;
-      }
-      plog("  module %s found (hk=0x%x) but dlsym missed", lnames[i], h);
-    }
-  }
+/* ------------------------------------------------------------------ */
+/* wire: every page that hosts engine code/data or carries a            */
+/* seam is WIRED (mlocked, kstuff remote syscall) in the TARGET's       */
+/* address space BEFORE any byte is written, and stays wired for the    */
+/* host's lifetime.  A wired page cannot be dropped by the page daemon, */
+/* so it can never re-fault with stock bytes or zeros, and a foreign    */
+/* mdbg read of it never faults under the non-sleeping mdbg mutex - the */
+/* crash #9/#10/#11 kill-chain dies with the anon cave home that caused */
+/* it.  This is the kstuff/ShadowMountPlus pattern (sm_kstuff.c:        */
+/* "Retain the cave and every patched text page before changing any     */
+/* bytes.  Keep them for the process lifetime").                        */
+/* Failures leave the installer gated (no arm) - the honest SMP answer: */
+/* "could not retain hook pages; hooks not installed".                  */
+/* Callers hold g_hosts_mtx; the syscalls are therefore serialized.     */
+/* Bug A fix: the kstuff kekcall gateway checks the                     */
+/* CALLER's credential.  The proven SMP kstuff client runs its whole    */
+/* session under authid 0x4800000000000006 (ShadowMountPlus main.c      */
+/* AUTHID_BASE, set at main() start), while this engine elevates to     */
+/* 0x4801000000000013 - and the first deployment's single probe         */
+/* at [1s] FAILED under that authid ("remote-syscall gateway NOT        */
+/* AVAILABLE"), leaving every seam/stub hook OFF for the whole session. */
+/* Fix: a GATE around every kekcall - swap our authid to the SMP-proven */
+/* value for the duration of ONE kekcall op, then restore.  Caps are    */
+/* deliberately NOT swapped: the engine already holds full caps, the    */
+/* kekcall check is authid-driven (SMP evidence), and swapping caps     */
+/* down would risk an unrestorable cred.  The window holds g_pt_mtx     */
+/* AND ti_sdk_mtx so no other engine thread can swap the cred (its own  */
+/* ctl_write_pt authid dance included) while the kekcall runs.  Lock    */
+/* order g_hosts_mtx -> g_pt_mtx -> ti_sdk_mtx; ti_sdk_mtx stays a leaf */
+/* (never held while taking another mutex, released first).             */
+#define KSTUFF_GATE_AUTHID 0x4800000000000006ULL
+/* Retry cadence 15 -> 2.  The DOWN-cadence loses the boot race: kstuff rises
+ * a few seconds into the boot, but the engine probed once at start and
+ * then sat blind until +15 s - every wire (mf/mf2/ISA guards) stayed
+ * OFF through the whole trophy record load, and the UI's first render
+ * drew real zeros until the late arm.  The probe is one kekcall plus
+ * an authid swap - cheap at 0.5 Hz. */
+#define KSTUFF_RETRY_SEC 2
+/* pre-elevation caps captured at engine start (diagnostics only - the
+ * gate keeps the CURRENT caps, see the block comment) */
+static uint8_t g_gate_caps[16];
+static bool g_gate_caps_ok;
 
-  errno = 0;
-  syscall(SYS_dl_get_list, pid, NULL, 0, &num);
-  if (num == 0) {
-    plog("  dl_get_list(pid=%d) gave 0 handles (errno=%d)", pid, errno);
+/* enter the gate: lock the window, swap the authid.  Returns the
+ * authid to restore (pass to kstuff_gate_leave), 0 on failure (window
+ * released; the caller must NOT run the kekcall). */
+static uint64_t kstuff_gate_enter(const char *tag) {
+  pthread_mutex_lock(&g_pt_mtx);
+  pthread_mutex_lock(&ti_sdk_mtx);
+  uint64_t saved = ti_sdk_get_ucred_authid_locked(getpid());
+  if (saved == 0) {
+    plog("KSTUFF gate: %s get authid failed errno=%d", tag, errno);
+    pthread_mutex_unlock(&ti_sdk_mtx);
+    pthread_mutex_unlock(&g_pt_mtx);
     return 0;
   }
-  if (num > sizeof(hbuf) / sizeof(hbuf[0]))
-    num = sizeof(hbuf) / sizeof(hbuf[0]);
-  errno = 0;
-  syscall(SYS_dl_get_list, pid, hbuf, num, &num);
-  if (num == 0) {
-    plog("  dl_get_list(fill) gave 0 handles (errno=%d)", errno);
+  if (ti_sdk_set_ucred_authid_locked(getpid(), KSTUFF_GATE_AUTHID) != 0) {
+    plog("KSTUFF gate: %s authid swap failed errno=%d", tag, errno);
+    pthread_mutex_unlock(&ti_sdk_mtx);
+    pthread_mutex_unlock(&g_pt_mtx);
     return 0;
   }
-  plog("  target modules: %zu", num);
-
-  for (size_t i = 0; i < num; i++) {
-    lk_module_info_t mi;
-    memset(&mi, 0, sizeof(mi));
-    if (syscall(SYS_dl_get_info_2, pid, 1, hbuf[i], &mi) != 0)
-      continue;
-    bool lk = (strncmp(mi.filename, "libkernel", 9) == 0);
-    if (!modules_dumped || lk)
-      plogf("  mod[%3zu] hk=0x%04llx %s%s", i, (unsigned long long)mi.handle,
-            mi.filename, lk ? "  <== candidate" : "");
-    if (!lk)
-      continue;
-    if (lk_resolve_on(pid, (int)mi.handle, tmp, true)) {
-      memcpy(out, tmp, sizeof(tmp));
-      plog("  libkernel handle=0x%llx (%s)",
-           (unsigned long long)mi.handle, mi.filename);
-      modules_dumped = true;
-      return (int)mi.handle;
-    }
-  }
-  modules_dumped = true;
-  return 0;
+  return saved;
 }
 
-/* OnionHEN-scheme install: ptrace-attach the host, mmap a fresh RWX
- * buffer, copy the worker blob in, spawn worker_thread_main via a
- * pthread_create stager and detach.  No .text patches, no tick stubs, no
- * blob in the TrophyAccessor padding - the only cross-process writes land
- * in memory this call itself mapped. */
-/* legacy ptrace-inject install (v4) - kept for reference; the v5-b
- * try_installs path uses install_cachefake instead */
-__attribute__((unused)) static void install_worker(struct mono_host *h) {
-  plog("install pid=%d: ptrace-inject mode (no .text patches)", h->pid);
+/* leave the gate: restore the authid and release the window */
+static void kstuff_gate_leave(const char *tag, uint64_t saved) {
+  if (saved &&
+      ti_sdk_set_ucred_authid_locked(getpid(), saved) != 0)
+    plog("KSTUFF gate: %s RESTORE FAILED errno=%d (staying on the gate "
+         "cred until the next gate op)", tag, errno);
+  pthread_mutex_unlock(&ti_sdk_mtx);
+  pthread_mutex_unlock(&g_pt_mtx);
+}
 
-  /* 0. zombie pre-filter (PT_ATTACH would fail on a reaped pid anyway;
-   *    this keeps the log readable and skips the whole window early) */
-  if (!host_sane(h)) {
-    h->istate = INS_FAILED;
-    snprintf(h->note, sizeof(h->note), "host not sane (zombie/stale)");
-    plog("  host not sane (mdbg!=dmap read) - skip");
+/* KEKCALL_CHECK through the gate - the readiness probe */
+static int kstuff_gate_probe(void) {
+  uint64_t saved = kstuff_gate_enter("probe");
+  if (!saved)
+    return -1;
+  errno = 0;
+  int rc = kstuff_probe();
+  kstuff_gate_leave("probe", saved);
+  if (rc != 0)
+    errno = EPERM; /* the raw kekcall does not set errno - normalize */
+  return rc;
+}
+
+/* SYS_mlock in the target through the gate - the wire primitive */
+static int kstuff_gate_mlock(pid_t pid, uintptr_t start, size_t span) {
+  uint64_t saved = kstuff_gate_enter("mlock");
+  if (!saved)
+    return -1;
+  errno = 0;
+  int rc = proc_remote_mlock(pid, start, span);
+  kstuff_gate_leave("mlock", saved);
+  if (rc != 0)
+    errno = EPERM; /* the raw kekcall does not set errno - normalize */
+  return rc;
+}
+
+static bool kstuff_ready(void) {
+  /* cached probe with a retry cadence while DOWN (Bug A fix): success
+   * is cached forever, but a failure is no longer a life sentence - the
+   * first deployment's single failed probe at [1s] (kstuff daemon not
+   * serving yet at engine start) cached "no" forever and kept every
+   * seam/stub hook OFF for the whole session.  Retry every
+   * KSTUFF_RETRY_SEC (2 s - the DOWN cadence was the boot
+   * race loser, see the define). */
+  static int state = -1; /* -1 unprobed, 0 no, 1 yes */
+  static long next_try;  /* engine_mono_sec() of the next retry */
+  static unsigned misses;
+  if (state == 1)
+    return true;
+  long now = engine_mono_sec();
+  if (state == 0 && now < next_try)
+    return false;
+  state = kstuff_gate_probe() == 0 ? 1 : 0;
+  if (state == 1) {
+    plog("KSTUFF: remote-syscall gateway %s",
+         misses ? "available (recovered after retries)" : "available");
+  } else {
+    misses++;
+    if (misses == 1 || (misses % 20) == 0)
+      plog("KSTUFF: remote-syscall gateway NOT AVAILABLE (try #%u, "
+           "retry in %ds) - hooks stay OFF", misses, KSTUFF_RETRY_SEC);
+    next_try = now + KSTUFF_RETRY_SEC;
+  }
+  return state != 0;
+}
+
+/* wire one range (rounded to PS5 16K pages) in the target.  Success is
+ * cached per host; a failure is not (retried at the installer cadence,
+ * log paced).  Wires the pages of the CURRENT prot - faulting a code
+ * page in under its RX entry carries the leaf X, so this is also the
+ * crash-#9 lesson in its simplest form: never touch the entry prot at
+ * all for in-image code. */
+/* drop one wire-cache entry (16K-page start).  Used when the region a
+ * page was wired for goes away (sprx unload): a stale cache entry would
+ * make host_wire_locked report success without re-mlocking the page
+ * after a reload at the same VA - and the fresh page would be
+ * non-resident again, re-opening the borrow kill-chain.  Leaves a hole
+ * in the cache; WIRE_MAX has headroom and mlock is idempotent. */
+static void wire_cache_drop_locked(struct mono_host *h, uint64_t va) {
+  uint64_t start = va & ~0x3FFFULL;
+  for (unsigned i = 0; i < h->wire_n && i < WIRE_MAX; i++) {
+    if (h->wire_va[i] == start) {
+      h->wire_va[i] = 0;
+      h->wire_len[i] = 0;
+      return;
+    }
+  }
+}
+
+/* drop EVERY cached wire entry of one host.  Teardown unmaps the
+ * whole module, and mlock does not survive a munmap - so after a
+ * teardown no cached entry can still describe a wired page.  Dropping
+ * them all is mandatory, not cosmetic: if a reload lands on the SAME
+ * base (live proof the bases repeat: 0x80b944000 was seen in two
+ * different boots), a stale entry would make host_wire_locked report
+ * "already wired" WITHOUT re-mlocking the fresh page - exactly the
+ * stale-cache trap the single-entry drop comment warns about. */
+static void wire_cache_reset_locked(struct mono_host *h) {
+  if (h->wire_n == 0)
     return;
+  memset(h->wire_va, 0, sizeof(h->wire_va));
+  memset(h->wire_len, 0, sizeof(h->wire_len));
+  h->wire_n = 0;
+  plogf("wire pid=%d: cache reset (teardown - no wired page survives "
+        "munmap)",
+        h->pid);
+}
+
+/* Wire note (crash #16 post-mortem): mlock rc=0 is NOT proof
+ * of a durable lock by itself - during the hooks/wire bisect the same call
+ * returned rc=0 for ISA-guard ranges that could not exist yet (the target
+ * lib was not even loaded), i.e. a placebo success.  The engine therefore no
+ * longer treats the wire as the load-bearing safety net for the SH hook:
+ * the entry detour lives in hot in-image code and the .bss slots keep
+ * stock values, so no engine VA is ever published into a page whose
+ * residency the wire would have to guarantee.  The wire stays for the
+ * mf/mf2 cave pages where it demonstrably worked.
+ *
+ * Update (death #18): the sh pad/body page is now pinned
+ * too - at ARM time only, immediately after a fresh dmap read proved
+ * residency, so the pin never has to populate a cold page.  This wire
+ * is NOT the hook's safety net (the stub lives in hot in-image code);
+ * it exists so a FOREIGN syscall-601 memop reader of the pad stub can
+ * never fault on an evicted page and take ShellUI down with a proxied
+ * exception. */
+static bool host_wire_locked(struct mono_host *h, uint64_t va, size_t len,
+                             const char *tag) {
+  const uint64_t page = 0x4000ULL;
+  uint64_t start = va & ~(page - 1);
+  uint64_t end = (va + len - 1) & ~(page - 1);
+  size_t span = (size_t)(end - start + page);
+
+  if (!h->pid || h->dead)
+    return false;
+  if (!g_wire_want)
+    return true; /* kill-switch "wire": no mlock (legacy residency);
+                  * report success so the arming cascade keeps running */
+  for (unsigned i = 0; i < h->wire_n && i < WIRE_MAX; i++)
+    if (h->wire_va[i] == start && h->wire_len[i] == span)
+      return true;
+  if (!kstuff_ready())
+    return false;
+  if (kstuff_gate_mlock(h->pid, (uintptr_t)start, span) != 0) {
+    h->wire_fail++;
+    if (h->wire_fail == 1 || (h->wire_fail % 100) == 0)
+      plogf("wire pid=%d: %s mlock FAILED errno=%d @0x%012llx (run %u) - "
+            "arm withheld",
+            h->pid, tag, errno, (unsigned long long)start, h->wire_fail);
+    return false;
   }
-
-  /* 1. legacy blob in the TrophyAccessor padding (previous build's
-   *    install): warn - its E9/tick hooks stay until the OLD payload is
-   *    /restore'd or the console reboots */
-  uint64_t legacy = 0;
-  if (rd_u64(h->pid, h->map_ta + BSS_SLACK_OFF + LEGACY_CTL_BLOB_OFF + CTL_MAGIC,
-             &legacy) == 0 &&
-      legacy == WORKER_MAGIC)
-    plog("  WARNING: legacy blob resident in TA padding (old build) - run "
-         "the old payload /restore first, or expect a double worker");
-
-  /* 2. libkernel helpers (syscall stub / pthread_create / usleep) */
-  intptr_t lks[3];
-  int hk = find_libkernel_syms(h->pid, lks);
-  if (!hk) {
-    h->istate = INS_FAILED;
-    snprintf(h->note, sizeof(h->note), "libkernel syms not found");
-    plog("  FAILED: syscall/pthread_create/usleep unresolved");
-    return;
-  }
-  plogf("  libkernel hk=0x%x getpid=0x%012" PRIx64 " pthread_create=0x%012" PRIx64
-        " usleep=0x%012" PRIx64,
-        hk, (uint64_t)lks[0], (uint64_t)lks[1], (uint64_t)lks[2]);
-
-  /* 2b. mono fntab + ctl patch BEFORE the attach: kernel_dynlib_dlsym is a
-   *     kernel-memory helper - it does NOT need the target stopped (the
-   *     /rescan scan resolves the same table on a live process).  OnionHEN
-   *     lesson (injector.c:256): "We can't stuck sceshellui for too long or
-   *     the system will kill it's process" - every dlsym inside the freeze
-   *     window stretched it pointlessly.  The ctl block is patched directly
-   *     INSIDE our own blob image (zeroed at load time): the single PT_IO
-   *     copyin below then carries everything, the dmap WRITE path stays
-   *     completely unused. */
-  int miss = 0;
-  uint64_t fntab[MF_COUNT];
-  for (int i = 0; i < MF_COUNT; i++) {
-    if (!kMonoFns[i]) { /* slot 15 = usleep, resolved from libkernel */
-      fntab[i] = (uint64_t)lks[2];
-      if (!lks[2]) {
-        miss++;
-        plog("  MISS usleep (libkernel) - thread poll loop needs it");
-      }
-      continue;
-    }
-    errno = 0;
-    intptr_t a = kernel_dynlib_dlsym(h->pid, h->h_mono, kMonoFns[i]);
-    fntab[i] = (a > 0) ? (uint64_t)a : 0;
-    if (a <= 0) {
-      miss++;
-      plogf("  MISS %s (errno=%d)", kMonoFns[i], errno);
-    }
-  }
-  if (miss)
-    plog("  %d/%d fns missing (degraded reader)", miss, MF_COUNT);
-  {
-    uint8_t *ctl = g_blob + CTL_BLOB_OFF; /* zeroed at load time */
-    uint64_t v64;
-    uint32_t v32;
-    v64 = WORKER_MAGIC;
-    memcpy(ctl + CTL_MAGIC, &v64, sizeof(v64));
-    v32 = WORKER_VERSION;
-    memcpy(ctl + CTL_VERSION, &v32, sizeof(v32));
-    v32 = (uint32_t)MF_COUNT;
-    memcpy(ctl + CTL_FN_COUNT, &v32, sizeof(v32));
-    memcpy(ctl + CTL_FNTAB, fntab, sizeof(fntab));
-    v32 = (uint32_t)WORKER_LOG_LEN;
-    memcpy(ctl + CTL_LOG_LEN, &v32, sizeof(v32));
-    /* fake/persist/dump words stay 0 (thread mode does not use them) */
-    v32 = THR_CMD_NONE;
-    memcpy(ctl + CTL_THR_CMD, &v32, sizeof(v32));
-    memcpy(ctl + CTL_THR_DONE, &v32, sizeof(v32));
-    memcpy(ctl + CTL_FLAGS2, &v32, sizeof(v32));
-    v64 = h->map_ta;
-    memcpy(ctl + CTL_MAPTA, &v64, sizeof(v64));
-    v64 = h->map_mono;
-    memcpy(ctl + CTL_MAPMONO, &v64, sizeof(v64));
-  }
-  plog("  ctl patched into blob image (fntab %d/%d, thread idle)",
-       MF_COUNT - miss, MF_COUNT);
-
-  /* 3. elevate to PTRACE_AUTHID for the whole inject window */
-  uint64_t saved_authid = kernel_get_ucred_authid(getpid());
-  if (kernel_set_ucred_authid(getpid(), PTRACE_AUTHID) != 0) {
-    h->istate = INS_FAILED;
-    snprintf(h->note, sizeof(h->note), "authid swap failed");
-    plog("  FAILED: authid swap errno=%d", errno);
-    return;
-  }
-
-  /* 4. attach (stops the target; also the liveness proof) */
-  if (pt_attach(h->pid) != 0) {
-    int e = errno;
-    kernel_set_ucred_authid(getpid(), saved_authid);
-    h->istate = INS_FAILED;
-    snprintf(h->note, sizeof(h->note), "ptrace attach failed");
-    plog("  FAILED: ptrace attach errno=%d", e);
-    return;
-  }
-  plog("  attached (ShellUI stopped)");
-
-  const char *err = NULL;
-  uint64_t map_len = ((BLOB_FOOTPRINT + 0xFFFULL) & ~0xFFFULL) + 0x1000;
-  uint64_t blob_va = 0;
-  int e = 0;
-
-  /* 5. remote mmap RW: blob footprint + one page for stager+pthread_t.
-   *    RW only, like the OnionHEN bootstrap (injector.c:169): v4.3 proved
-   *    a plain mmap PROT_EXEC is accepted but the X does NOT take effect
-   *    on FW 11.20 - the stager died EIO.  Exec comes from kernel_mprotect
-   *    in step 8 - the exact call OnionHEN itself uses for the executable
-   *    bootstrap (injector.c:182) and X-elf-segments (elfldr.c:298).
-   *    HINT in the normal mapping range; without MAP_FIXED addr is only
-   *    a hint. */
-  errno = 0;
-  intptr_t mi = pt_mmap(h->pid, (intptr_t)0x00000810000000ULL, map_len,
-                        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1,
-                        0, lks[0] + 0xa);
-  if (mi <= 0 || mi == (intptr_t)-1) {
-    err = "remote mmap failed";
-    e = errno;
-    goto out_err;
-  }
-  blob_va = (uint64_t)mi;
-  h->blob_va = blob_va; /* ctl_write/tail use the field - set EARLY */
-  plogf("  mmap RW blob=0x%012" PRIx64 " len=0x%" PRIx64, blob_va, map_len);
-
-  /* 6. fntab + ctl were resolved and patched BEFORE the attach (see 2b):
-   *    the copyin below carries the ready-to-run blob - the freeze window
-   *    holds only mmap/copyin/mprotect/stager. */
-  plogf("  ctl pre-patched (fntab %d/%d, thread idle)", MF_COUNT - miss,
-        MF_COUNT);
-
-  /* 7. copy the worker blob in via PT_IO (target stopped) and verify,
-   *    ctl magic included */
-  errno = 0;
-  if (pt_copyin(h->pid, g_blob, (intptr_t)blob_va, g_blob_len) != 0) {
-    err = "blob PT_IO copyin failed";
-    e = errno;
-    goto out_err;
-  }
-  {
-    uint8_t rb[32], cv[16];
-    uint64_t magic_v = WORKER_MAGIC;
-    if (pt_copyout(h->pid, (intptr_t)blob_va, rb, sizeof(rb)) != 0 ||
-        memcmp(rb, g_blob, sizeof(rb)) != 0) {
-      err = "blob verify failed";
-      e = errno;
-      goto out_err;
-    }
-    if (pt_copyout(h->pid, (intptr_t)(blob_va + CTL_BLOB_OFF), cv,
-                   sizeof(cv)) != 0 ||
-        memcmp(cv, &magic_v, sizeof(magic_v)) != 0) {
-      err = "ctl magic verify failed (PT_IO)";
-      e = errno;
-      goto out_err;
+  h->wire_fail = 0;
+  if (h->wire_n < WIRE_MAX) {
+    h->wire_va[h->wire_n] = start;
+    h->wire_len[h->wire_n] = (uint32_t)span;
+    h->wire_n++;
+  } else {
+    /* cache full: not fatal - mlock is idempotent, re-wiring is free */
+    if (h->wire_n == WIRE_MAX) {
+      h->wire_n++;
+      plogf("wire pid=%d: wire cache full - %s wired anyway (uncached)",
+            h->pid, tag);
     }
   }
-  plogf("  blob copied+verified (%zu bytes via PT_IO, ctl magic OK)",
-        g_blob_len);
+  plogf("wire pid=%d: %s wired @0x%012llx len=0x%zx", h->pid, tag,
+        (unsigned long long)start, span);
+  return true;
+}
 
-  /* 8. exec over the whole mapping - the SAME call OnionHEN uses for the
-   *    executable bootstrap (injector.c:182) and X-elf-segments
-   *    (elfldr.c:298).  v4.3 lesson: a plain mmap PROT_EXEC is accepted
-   *    but the X does NOT take effect on FW 11.20 (stager died EIO).
-   *    v4.7: pt_msync DROPPED - the freeze rounds started exactly when it
-   *    was added (v4.5), OnionHEN's ShellUI path (create_remote_thread)
-   *    does NOT msync, and v4.2 ran the stager fine without it. */
-  errno = 0;
-  if (kernel_mprotect(h->pid, (intptr_t)blob_va, map_len, 7) != 0) {
-    err = "kernel mprotect RWX failed";
-    e = errno;
-    goto out_err;
-  }
+/* wire + X for the legacy RW-padding cave page: the leaf X of an RW
+ * page only comes from a fault UNDER a raised entry prot (crash #9
+ * lesson), so raise the entry prot first, then wire (the mlock fault
+ * gains X), then verify the leaf really carries X.  NOT deduped against
+ * plain wires: a plain host_wire_locked on the same page (mf/mf2/sh
+ * data blocks wire it first) leaves the leaf WITHOUT X, so the X dance
+ * must run even for an already-cached page.  The X re-check is cheap
+ * and the arm sites are rare (rn arms + wd fallback). */
+static bool host_wire_x_locked(struct mono_host *h, uint64_t va, size_t len,
+                               const char *tag) {
+  uint64_t start = va & ~0x3FFFULL;
+  uint64_t pa, plen, pte = 0;
+  bool cached = false;
 
-  /* 9. spawn the worker thread the OnionHEN create_remote_thread way
-   *    (injector.c:313 - the path whose comment warns about not freezing
-   *    sceshellui): pthread_create is called DIRECTLY via pt_call and
-   *    single-stepped to its own ret - NO stager, NO int3, NO extra
-   *    SIGTRAP events (the v4.5/v4.6 stager flow froze the whole process
-   *    after the detach: thread created, never ran). */
-  uint64_t stage_va = blob_va + ((BLOB_FOOTPRINT + 0xFFFULL) & ~0xFFFULL);
-  uint64_t entry_va = blob_va + THREAD_ENTRY_OFF;
-  uint64_t scratch_va = stage_va + 0x80; /* pthread_t lands here */
-  errno = 0;
-  long pc_ret = pt_call(h->pid, (intptr_t)lks[1], scratch_va, 0, entry_va, 0,
-                        0, 0);
-#if 0 /* v4.7: stager removed - OnionHEN create_remote_thread path */
-  uint8_t stage[64];
-  size_t so = 0;
-  stage[so++] = 0x55;                       /* push rbp                  */
-  stage[so++] = 0x48, stage[so++] = 0x89, stage[so++] = 0xE5; /* mov rbp,rsp */
-  stage[so++] = 0x48, stage[so++] = 0xBF;   /* movabs rdi, scratch       */
-  memcpy(stage + so, &scratch_va, 8), so += 8; /* (&tid in OUR page, not
-                                             * the interrupted stack)   */
-  stage[so++] = 0x31, stage[so++] = 0xF6;   /* xor esi,esi (attr=NULL)   */
-  stage[so++] = 0x48, stage[so++] = 0xB8;   /* movabs rdx, entry         */
-  memcpy(stage + so, &entry_va, 8), so += 8;
-  stage[so++] = 0x31, stage[so++] = 0xC9;   /* xor ecx,ecx (arg=NULL)    */
-  stage[so++] = 0x45, stage[so++] = 0x31,
-      stage[so++] = 0xC0;                   /* xor r8d,r8d (name=NULL)   */
-  stage[so++] = 0x4D, stage[so++] = 0x31,
-      stage[so++] = 0xC9;                   /* xor r9,r9 (arg5=NULL)     */
-  stage[so++] = 0x48, stage[so++] = 0xB8;   /* movabs rax, pthread_create*/
-  memcpy(stage + so, &lks[1], 8), so += 8;
-  stage[so++] = 0xFF, stage[so++] = 0xD0;   /* call rax                  */
-  stage[so++] = 0x48, stage[so++] = 0xB9;   /* movabs rcx, scratch+8     */
-  {
-    uint64_t rv = scratch_va + 8;
-    memcpy(stage + so, &rv, 8), so += 8;
-  }
-  stage[so++] = 0x89, stage[so++] = 0x01;   /* mov [rcx], eax (retval)   */
-  stage[so++] = 0x31, stage[so++] = 0xC0;   /* xor eax,eax               */
-  stage[so++] = 0xC9;                       /* leave                     */
-  stage[so++] = 0xCC;                       /* int3 (sync point)         */
-  /* rip AFTER the int3 executes - the ONLY valid sync-point signature
-   * (a pthread_create inside the traced process births an LWP whose
-   * SIGTRAP stop is indistinguishable from the int3 by signal alone) */
-#endif /* v4.7 stager removed */
-
-  {
-    uint64_t tid = 0;
-    errno = 0;
-    if (pt_copyout(h->pid, (intptr_t)scratch_va, &tid, sizeof(tid)) != 0) {
-      err = "tid copyout failed";
-      e = errno;
-      goto out_err;
+  if (!h->pid || h->dead)
+    return false;
+  for (unsigned i = 0; i < h->wire_n && i < WIRE_MAX; i++)
+    if (h->wire_va[i] == start) {
+      cached = true;
+      break;
     }
-    if (pc_ret == -1) {
-      err = "pt_call pthread_create failed";
-      e = errno;
-      goto out_err;
+  if (!cached && !kstuff_ready())
+    return false;
+  if (ti_sdk_mprotect(h->pid, (intptr_t)start, 0x1000, 7) != 0) {
+    h->wire_fail++;
+    if (h->wire_fail == 1 || (h->wire_fail % 100) == 0)
+      plogf("wire pid=%d: %s mprotect RWX FAILED errno=%d - arm withheld",
+            h->pid, tag, errno);
+    return false;
+  }
+  if ((g_wire_want &&
+       kstuff_gate_mlock(h->pid, (uintptr_t)start, 0x4000) != 0)) {
+    h->wire_fail++;
+    if (h->wire_fail == 1 || (h->wire_fail % 100) == 0)
+      plogf("wire pid=%d: %s mlock FAILED errno=%d @0x%012llx (run %u) - "
+            "arm withheld",
+            h->pid, tag, errno, (unsigned long long)start, h->wire_fail);
+    return false;
+  }
+  h->wire_fail = 0;
+  if (proc_getpte(h->pid, (uintptr_t)start, &pa, &plen, &pte) != 0 ||
+      (pte & PROC_PG_NX) != 0) {
+    plogf("wire pid=%d: %s page NX after RWX+mlock - arm withheld", h->pid,
+          tag);
+    return false;
+  }
+  if (!cached) {
+    if (h->wire_n < WIRE_MAX) {
+      h->wire_va[h->wire_n] = start;
+      h->wire_len[h->wire_n] = 0x4000;
+      h->wire_n++;
     }
-    plogf("  pthread_create retval=%ld tid=0x%012" PRIx64 " (%s)", pc_ret,
-          tid, (pc_ret == 0 && tid != 0) ? "thread created" : "NOT CREATED");
+    plogf("wire pid=%d: %s wired RWX @0x%012llx", h->pid, tag,
+          (unsigned long long)start);
   }
+  return true;
+}
 
-  /* 10. detach + restore authid */
-  errno = 0;
-  if (pt_detach(h->pid, 0) != 0)
-    plog("  WARNING: pt_detach failed errno=%d", errno);
-  kernel_set_ucred_authid(getpid(), saved_authid);
-  plog("  detached; authid restored");
-
-  /* 11. read-path probe: the SAME 16 ctl bytes through BOTH channels.
-   *     Decides whether the dmap walk and the mdbg memop tell the truth
-   *     for the blob VA (reads are safe; the garbage /status fields came
-   *     exactly from this ambiguity).  Want: WORKER_MAGIC LE on both. */
-  {
-    uint8_t pd[16], pm[16];
-    uint64_t magic_v = WORKER_MAGIC;
-    const uint8_t *mw = (const uint8_t *)&magic_v;
-    /* 2026-11-15: the mdbg leg is gated by a PTE check - a foreign mdbg
-     * read memop is proxied by the kernel into a thread of the target
-     * process, so an unmapped VA must never reach it (ShellUI "proxied
-     * exception" crash verdict). */
-    uint64_t pa1 = 0, plen1 = 0;
-    int pte1 = proc_getpaddr(h->pid, h->blob_va + CTL_BLOB_OFF, &pa1, &plen1);
-    errno = 0;
-    int dm = proc_read_dmap(h->pid, h->blob_va + CTL_BLOB_OFF, pd, 16);
-    int mb = (pte1 == 0 && plen1 >= 16)
-                 ? proc_read_mdbg(h->pid, h->blob_va + CTL_BLOB_OFF, pm, 16)
-                 : -1;
-    plogf("  probe dmap rc=%d %02x %02x %02x %02x %02x %02x %02x %02x | "
-          "mdbg rc=%d %02x %02x %02x %02x %02x %02x %02x %02x | want "
-          "%02x %02x %02x %02x %02x %02x %02x %02x",
-          dm, pd[0], pd[1], pd[2], pd[3], pd[4], pd[5], pd[6], pd[7], mb,
-          pm[0], pm[1], pm[2], pm[3], pm[4], pm[5], pm[6], pm[7], mw[0],
-          mw[1], mw[2], mw[3], mw[4], mw[5], mw[6], mw[7]);
-  }
-
-  /* 12. liveness check: the worker logs "W thr start" immediately.
-   *     dmap-direct reads - mdbg lies for the blob VA. */
-  sleep(2);
-  {
-    uint64_t lpos = 0;
-    uint32_t tdone = 0;
-    proc_read_dmap(h->pid, h->blob_va + CTL_BLOB_OFF + CTL_LOG_POS, &lpos,
-                   sizeof(lpos));
-    proc_read_dmap(h->pid, h->blob_va + CTL_BLOB_OFF + CTL_THR_DONE, &tdone,
-                   sizeof(tdone));
-    if (lpos > 0)
-      plogf("  worker log moving (log_pos=%" PRIu64 ", thr_done=%u) - alive",
-            lpos, (unsigned)tdone);
-    else
-      plog("  WARNING: worker log empty after 2s (see tail for errors)");
-  }
-
-  h->hooked = true;
-  h->istate = INS_INSTALLED;
-  snprintf(h->note, sizeof(h->note), "worker thread injected (ptrace)");
-  plog("  DONE: injected (no .text patches; worker thread live)");
-  return;
-
-out_err:
-  e = e ? e : errno;
-  errno = 0;
-  pt_detach(h->pid, 0); /* best effort - the stop may already be gone */
-  kernel_set_ucred_authid(getpid(), saved_authid);
-  h->istate = INS_FAILED;
-  snprintf(h->note, sizeof(h->note), "%s", err ? err : "inject failed");
-  plog("  FAILED: %s (errno=%d)", err ? err : "?", e);
+/* the TA RW-padding page: SH data blocks, MERGE_BLOCK, the RN caves
+ * (#3/#4/#5 execute there) - one wire covers them all */
+static bool host_wire_ta_rw_locked(struct mono_host *h) {
+  return host_wire_x_locked(h, h->map_ta + MERGE_CAVE_OFF, 0x4000, "ta-rw");
 }
 
 /* ------------------------------------------------------------------ */
@@ -2067,7 +2035,7 @@ out_err:
 /* and stores it into the merged record:                                */
 /*   lvl/prog/tier: fake!=0 -> fake, else copy [r15+field] (T2 real);   */
 /*   counts:        fake!=0 -> overwrite the T1+T2 sum, else copy the   */
-/*                  T2 sub-record's own counter (v2 - the "leave the    */
+/*                  T2 sub-record's own counter (the "leave the         */
 /*                  sum" arm summed the T1 record's REF fields whenever */
 /*                  a fresh T1 stub had not been zeroed yet: sv=ptr_lo, */
 /*                  br=ptr_hi=8, pt/gd=0 - the garbage the UI showed).  */
@@ -2084,7 +2052,7 @@ out_err:
 /* every query - the live cache churn/rebuild race (UI reads fresh      */
 /* objects before the ticker rewrites them) cannot drop the fake.       */
 
-/* 5 displaced + 3x19 lpt + 4x19 counts (v2: fake-or-copy-T2, see
+/* 5 displaced + 3x19 lpt + 4x19 counts (fake-or-copy-T2, see
  * fake_offsets.h) + 22 acc (slot 7) + 5 jmp = 165 */
 #define MF_CAVE_LEN 165
 #define MF_BLOCK_LEN 32
@@ -2118,7 +2086,7 @@ static size_t mf_emit_lpt(uint8_t *c, size_t o, uint64_t cave_va,
   return o;
 }
 
-/* counts (v2): fake!=0 -> overwrite the summed field with the fake;
+/* counts: fake!=0 -> overwrite the summed field with the fake;
  * else copy the LIVE T2 sub-record's own counter (r15) over the sum.
  * The old "leave the sum" arm summed the T1 record's REF fields as
  * counters whenever the ticker had not zeroed a fresh T1 stub yet -
@@ -2135,7 +2103,7 @@ static size_t mf_emit_cnt(uint8_t *c, size_t o, uint64_t cave_va,
  * The flag check comes FIRST, the ptr load sits BEHIND it: the slot is
  * 0 until the ticker's first successful refresh, and an unchecked
  * `mov rax,[0]` crashed SceShellUI on the first post-install query
- * (R25 - the v5-b4 "baseline" crash).  base_va is the ABSOLUTE VA of
+ * (R25 - the "baseline" crash).  base_va is the ABSOLUTE VA of
  * this emitter (cave_va + current offset) - same rule as
  * mf_emit_fake_load (the R22 rip-relative lesson). */
 static size_t mf_emit_acc(uint8_t *c, uint64_t base_va, uint64_t blk_va) {
@@ -2157,23 +2125,22 @@ static size_t mf_emit_acc(uint8_t *c, uint64_t base_va, uint64_t blk_va) {
   return o;
 }
 
-/* reference copies of the cave bodies for wd_bytes_locked.  The emitted
- * bytes are host-INDEPENDENT (every rel/disp is module-relative, the
- * mapbase cancels out), so one reference per cave arms every host:
- * the watchdog byte-compares the live cave against these and restores
- * verbatim when the page was rebuilt under it. */
-static uint8_t g_mf_cave_ref[MF_CAVE_LEN];
-static bool g_mf_cave_ref_ok;
-static uint8_t g_mf2_cave_ref[UR1_CAVE_LEN];
-static bool g_mf2_cave_ref_ok;
+/* (the wd reference copies of the cave bodies live in the per-host
+ * mono_host images - mf_img/mf2_img - because the emitted disp32s
+ * differ per host) */
 
-/* RX-tail write policy (2026-11-22): every exec area we write must read
+/* RX-tail write policy: every exec area we write must read
  * back all-zero (fresh module mapping - the .text tail is linker
  * padding) or already match our own bytes (engine re-arm on a live
  * host).  Anything else means the module layout differs from the build
  * this engine was compiled for - never write (the thunk/seam signature
  * checks do not cover the tail bytes). */
-static bool rx_area_ok(struct mono_host *h, uint64_t va, const uint8_t *want,
+/* (no callers left - every exec area this function guarded is wired at
+ * arm time and checked zero/ours inside the installers.  Kept for the
+ * legacy /rnarm adopt paths.) */
+__attribute__((unused)) static bool rx_area_ok(struct mono_host *h,
+                                               uint64_t va,
+                                               const uint8_t *want,
                        size_t n, const char *tag) {
   uint8_t rb[512];
   if (n == 0 || n > sizeof(rb) ||
@@ -2217,35 +2184,70 @@ static void mf_build_cave(uint8_t *c, uint64_t cave_va, uint64_t blk_va,
 static bool mf_install(struct mono_host *h) {
   if (h->mf_ok)
     return true; /* already armed (re-arm of the same host) */
+  if (!g_hooks_want)
+    return false; /* kill-switch "hooks": no new caves (already-armed
+                   * hosts keep theirs - /restore tears down) */
+  /* the cave CODE lives in the TA RX tail (the in-image
+   * architecture) - every hosting page is wired first, so the
+   * drop/refault crash mode cannot happen (the wire
+   * also faults the pages in, which retires the old "seam unreadable
+   * (not resident?)" wait).
+   * A wire failure is no longer an arm abort.  At boot the
+   * kstuff gateway rose at ~15 s (probe retry cadence) while the
+   * trophy record load made the seam/cave/block pages resident at the
+   * init marker (~11-12 s) - gating the arm on the wire held the
+   * first-query fake back for the whole gap and the UI drew real
+   * zeros.  Arm UNWIRED instead: every hosting page must pass its own
+   * dmap access below (proc_getpaddr refuses non-resident pages -
+   * nothing is ever written blind), the wd byte watches guard the
+   * pages meanwhile, and the wd upgrade pass mlocks them the moment
+   * the gateway rises.  This is the shipped "wire":false residency
+   * mode, applied only while the gateway is down. */
+  if (!h->map_ta)
+    return false;
   uint64_t seam = h->map_ta + RVA_UR_LOCALQ_LASTSTORE;
   uint64_t cave = h->map_ta + MF_CAVE_CODE_OFF;
   uint64_t blk = h->map_ta + MERGE_BLOCK_OFF;
-  static const uint8_t want[5] = {0x41, 0x89, 0x44, 0x24, 0x24};
+  bool wired = host_wire_locked(h, seam, 5, "mf seam") &&
+               host_wire_locked(h, cave, MF_CAVE_LEN, "mf cave") &&
+               host_wire_locked(h, blk, MF_BLOCK_LEN, "mf block");
   uint8_t orig[5];
   if (proc_read_dmap(h->pid, (uintptr_t)seam, orig, sizeof(orig)) != 0) {
-    plogf("mf pid=%d: seam @0x%012" PRIx64 " unreadable", h->pid, seam);
+    /* flag "not a real attempt" for the early-arm cap and rate-limit
+     * the log - while TA is still loading its pages are not yet
+     * resident, and burning the cap on those misses gave up arming
+     * forever (the pid 123/126 regression).  The refunded
+     * early_tries oscillate around 1, so an ==1 condition would fire
+     * every tick - dedicated pacing counter instead. */
+    h->early_unread = true;
+    h->mf_wait++;
+    if (h->mf_wait == 1 || (h->mf_wait % 80) == 0)
+      plogf("mf pid=%d: seam @0x%012" PRIx64 " unreadable (not resident?)",
+            h->pid, seam);
     return false;
   }
-  /* build the cave image first - the bytes are host-independent
-   * (module-relative), so the RX area check below can recognize our own
-   * leftover from a previous engine run */
+  h->mf_wait = 0;
+  /* build the cave image first - the disp32s span the RX tail and the
+   * TA mapbase, so the bytes are PER-HOST (stashed for the wd watch) */
   uint8_t c[MF_CAVE_LEN];
   mf_build_cave(c, cave, blk, seam + 5);
-  /* stash the reference for wd_bytes_locked */
-  memcpy(g_mf_cave_ref, c, sizeof(c));
-  g_mf_cave_ref_ok = true;
+  memcpy(h->mf_img, c, sizeof(c));
+  h->mf_img_ok = true;
   bool adopt = false;
-  if (memcmp(orig, want, sizeof(want)) != 0) {
+  if (memcmp(orig, k_mf_seam_stock, sizeof(k_mf_seam_stock)) != 0) {
     /* not the stock store - is it OUR OWN previous E9 (the payload was
      * redeployed without /quit, so the old patch is still live in the
      * host)?  Then adopt it: drop the old patch and re-arm at the RX
-     * tail.  A legacy pre-RX-tail run left an E9 into the retired RW
-     * page (MERGE_CAVE_OFF) - adopt that too. */
+     * tail.  Retired targets: the legacy RW page (MERGE_CAVE_OFF) and
+     * the anon cave home (anywhere in the hint region - healed to
+     * stock, then re-armed in-image). */
     if (orig[0] == 0xe9) {
       int32_t rel;
       memcpy(&rel, orig + 1, 4);
       uint64_t tgt = (uint64_t)((int64_t)seam + 5 + rel);
-      if (tgt == cave || tgt == h->map_ta + MERGE_CAVE_OFF)
+      if (tgt == cave ||
+          (tgt >= CAVE_HOME_HINT && tgt < CAVE_HOME_HINT + CAVE_HOME_LEN) ||
+          tgt == h->map_ta + MERGE_CAVE_OFF)
         adopt = true;
     }
     if (!adopt) {
@@ -2254,7 +2256,7 @@ static bool mf_install(struct mono_host *h) {
       return false;
     }
     plogf("mf pid=%d: adopting seam left by a previous payload run", h->pid);
-    memcpy(orig, want, sizeof(orig)); /* the true original is known */
+    memcpy(orig, k_mf_seam_stock, sizeof(k_mf_seam_stock));
     /* stop new cave entries while the seam is re-armed; in-flight
      * threads inside the retired RW-page cave still read the block
      * (zeroed below = fake off) and return through 0x34878 */
@@ -2279,25 +2281,6 @@ static bool mf_install(struct mono_host *h) {
         return false;
       }
     }
-  }
-  /* the cave CODE area is in the .text RX tail - never write over
-   * foreign bytes (layout mismatch guard) */
-  if (!rx_area_ok(h, cave, c, sizeof(c), "mf"))
-    return false;
-  /* 2026-11-22: no kernel_mprotect anymore - the .text mapping is
-   * already executable (entry prot R|X survives mapping rebuilds, the
-   * old RW-page X lived only in the leaf PTE and was lost on every
-   * rebuild).  Log the arm-time baseline so any future lost-X on the RX
-   * page is provable. */
-  {
-    uint64_t pa, plen, pte;
-    if (proc_getpte(h->pid, (uintptr_t)(cave & ~(uintptr_t)0xfff), &pa, &plen,
-                    &pte) == 0)
-      plogf("mf pid=%d: RX leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
-            pte, (int)((pte & PROC_PG_NX) != 0),
-            (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
-    else
-      plogf("mf pid=%d: RX leaf pte probe failed (page not resident)", h->pid);
   }
   /* 7 slot dwords + acc pad + the qword acc ptr slot: the cave must
    * never see a stale/garbage pointer there (R25) */
@@ -2331,6 +2314,7 @@ static bool mf_install(struct mono_host *h) {
     plogf("mf pid=%d: seam verify failed", h->pid);
     return false;
   }
+  memcpy(h->mf_jmp, jmp, sizeof(h->mf_jmp)); /* wd seam reference */
   h->mf_seam = seam;
   memcpy(h->mf_orig, orig, sizeof(orig));
   memset(h->mf_cur, 0, sizeof(h->mf_cur));
@@ -2338,10 +2322,13 @@ static bool mf_install(struct mono_host *h) {
   h->mf_acc_ptr = 0;
   h->mf_any = false;
   h->mf_ok = true;
-  plogf("mf pid=%d: Execute merge-fix armed (seam 0x%012" PRIx64
-        " -> RX cave 0x%012" PRIx64 ", block 0x%012" PRIx64
+  h->mf_unwired = !wired;
+  plogf("mf pid=%d: Execute merge-fix armed%s (seam 0x%012" PRIx64
+        " -> RX-tail cave 0x%012" PRIx64 ", block 0x%012" PRIx64
         ", fake enforced on every query)",
-        h->pid, seam, cave, blk);
+        h->pid,
+        wired ? "" : " UNWIRED (gateway down - wd guards, wire upgrades)",
+        seam, cave, blk);
   return true;
 }
 
@@ -2409,41 +2396,53 @@ static void mf2_build_cave(uint8_t *c, uint64_t cave_va, uint64_t blk_va,
 static bool mf2_install(struct mono_host *h) {
   if (h->mf2_ok)
     return true;
+  if (!g_hooks_want)
+    return false; /* kill-switch "hooks": no new caves */
   if (!h->mf_ok)
     return false; /* the block arming belongs to the merge cave */
+  /* cave CODE in the TA RX tail again, pages wired first (see
+   * mf_install; a wire failure no longer aborts - unwired boot
+   * arm + wd upgrade, the reads below prove residency either way) */
   uint64_t seam = h->map_ta + RVA_UR1_SEAM;
   uint64_t cave = h->map_ta + UR1_CAVE_CODE_OFF;
-  static const uint8_t want[6] = {0x89, 0x48, 0x24, 0x4c, 0x8b, 0xf8};
+  bool wired = host_wire_locked(h, seam, 6, "mf2 seam") &&
+               host_wire_locked(h, cave, UR1_CAVE_LEN, "mf2 cave");
   uint8_t orig[6];
   if (proc_read_dmap(h->pid, (uintptr_t)seam, orig, sizeof(orig)) != 0) {
-    plogf("mf2 pid=%d: seam @0x%012" PRIx64 " unreadable", h->pid, seam);
+    /* same demand-paging refund + log pacing as mf_install; the
+     * refunded early_tries oscillate around 1, so a dedicated pacing
+     * counter is used (an ==1 condition would fire every tick) */
+    h->early_unread = true;
+    h->mf2_wait++;
+    if (h->mf2_wait == 1 || (h->mf2_wait % 80) == 0)
+      plogf("mf2 pid=%d: seam @0x%012" PRIx64 " unreadable (not resident?)",
+            h->pid, seam);
     return false;
   }
-  /* build the cave image first (host-independent, see mf_install) */
+  h->mf2_wait = 0;
+  /* build the cave image first (per-host, see mf_install) */
   uint8_t c[UR1_CAVE_LEN];
   mf2_build_cave(c, cave, h->map_ta + MERGE_BLOCK_OFF, seam + 6,
                  h->map_ta + RVA_UR_KLASS_SLOT);
-  /* stash the reference for wd_bytes_locked */
-  memcpy(g_mf2_cave_ref, c, sizeof(c));
-  g_mf2_cave_ref_ok = true;
+  memcpy(h->mf2_img, c, sizeof(c));
+  h->mf2_img_ok = true;
   bool adopt = false;
-  if (memcmp(orig, want, sizeof(want)) != 0) {
+  if (memcmp(orig, k_mf2_seam_stock, sizeof(k_mf2_seam_stock)) != 0) {
     if (orig[0] == 0xe9) {
       int32_t rel;
       memcpy(&rel, orig + 1, 4);
       /* The CPU leaves a 5-byte E9 at seam+5.  Accept our own seam
-       * (target == the RX-tail cave) and HEAL a legacy seam: a
-       * pre-RX-tail run pointed at the retired RW page (0xFFD00), a
-       * stale 1.0.5 run at cave-1 (0xFFCFF, the off-by-one that killed
-       * ShellUI).  All three are restored to stock below and re-armed
-       * at the RX tail. */
+       * (target == the RX-tail cave) and HEAL retired seams: an old
+       * run pointed at the retired RW page (0xFFD00), a broken build
+       * at cave-1 (0xFFCFF, the off-by-one that killed ShellUI), the
+       * cave-home era at the anon home (anywhere in the hint region).
+       * All are restored to stock below and re-armed in-image. */
       uint64_t tgt = (uint64_t)((int64_t)seam + 5 + rel);
-      if (tgt == cave) {
-        adopt = true;
-      } else if (tgt == h->map_ta + UR1_CAVE_OFF ||
-                 tgt == h->map_ta + UR1_CAVE_OFF - 1) {
-        plogf("mf2 pid=%d: legacy RW-page seam (E9 -> 0x%05llx) - healing",
-              h->pid, (unsigned long long)(tgt - h->map_ta));
+      if (tgt == cave ||
+          (tgt >= CAVE_HOME_HINT && tgt < CAVE_HOME_HINT + CAVE_HOME_LEN) ||
+          tgt == h->map_ta + UR1_CAVE_CODE_OFF ||
+          tgt == h->map_ta + UR1_CAVE_OFF ||
+          tgt == h->map_ta + UR1_CAVE_OFF - 1) {
         adopt = true;
       }
     }
@@ -2454,29 +2453,13 @@ static bool mf2_install(struct mono_host *h) {
     }
     plogf("mf2 pid=%d: adopting seam left by a previous payload run",
           h->pid);
-    memcpy(orig, want, sizeof(orig));
+    memcpy(orig, k_mf2_seam_stock, sizeof(k_mf2_seam_stock));
     if (proc_write_dmap(h->pid, (uintptr_t)seam, orig, sizeof(orig)) != 0) {
       plogf("mf2 pid=%d: adopt seam restore failed", h->pid);
       return false;
     }
   }
-  /* the cave CODE area is in the .text RX tail - never write over
-   * foreign bytes (layout mismatch guard, see rx_area_ok) */
-  if (!rx_area_ok(h, cave, c, sizeof(c), "mf2"))
-    return false;
-  /* no kernel_mprotect anymore - the .text mapping is already
-   * executable (see mf_install); arm-time PTE baseline stays */
-  {
-    uint64_t pa, plen, pte;
-    if (proc_getpte(h->pid, (uintptr_t)(cave & ~(uintptr_t)0xfff), &pa, &plen,
-                    &pte) == 0)
-      plogf("mf2 pid=%d: RX leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
-            pte, (int)((pte & PROC_PG_NX) != 0),
-            (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
-    else
-      plogf("mf2 pid=%d: RX leaf pte probe failed (page not resident)",
-            h->pid);
-  }
+  /* the RX-tail cave is wired (host_wire above) - write + verify */
   if (proc_write_dmap(h->pid, (uintptr_t)cave, c, sizeof(c)) != 0) {
     plogf("mf2 pid=%d: cave write failed", h->pid);
     return false;
@@ -2489,12 +2472,13 @@ static bool mf2_install(struct mono_host *h) {
   }
   uint8_t jmp[5];
   /* 5-byte E9: the CPU resumes at seam+5, so the displacement must reach
-   * `cave` from seam+5.  1.0.5 computed it from seam+6 and the jump landed
-   * on cave-1 (0xFFCFF) -> SIGSEGV on `add [rax+0x89],dl` (rax=0) the first
-   * time the single-tier producer ran the seam (crash-report RIP
-   * ta+0xFFCFF, 2026-11-18).  NOTE: seam+6 stays the cave's RETURN address
-   * (6 displaced bytes: mov [rax+24h],ecx + mov r15,rax); only the E9
-   * displacement is 5-based. */
+   * `cave` from seam+5 (an off-by-one build computed it from seam+6 and
+   * the jump landed on cave-1 (0xFFCFF) -> SIGSEGV on
+   * `add [rax+0x89],dl` (rax=0) the first time the single-tier producer
+   * ran the seam - crash-report RIP ta+0xFFCFF).  NOTE:
+   * seam+6 stays the cave's RETURN address (6 displaced bytes:
+   * mov [rax+24h],ecx + mov r15,rax); only the E9 displacement is
+   * 5-based. */
   int32_t rel = (int32_t)(cave - (seam + 5));
   jmp[0] = 0xe9;
   memcpy(jmp + 1, &rel, 4);
@@ -2508,17 +2492,21 @@ static bool mf2_install(struct mono_host *h) {
     plogf("mf2 pid=%d: seam verify failed", h->pid);
     return false;
   }
+  memcpy(h->mf2_jmp, jmp, sizeof(h->mf2_jmp)); /* wd seam reference */
   h->mf2_seam = seam;
   memcpy(h->mf2_orig, orig, sizeof(orig));
   h->mf2_ok = true;
-  plogf("mf2 pid=%d: single-tier producer cave armed (seam 0x%012" PRIx64
-        " -> RX cave 0x%012" PRIx64 ", fake lvl/prog/tier + acc on every "
+  h->mf2_unwired = !wired;
+  plogf("mf2 pid=%d: single-tier producer cave armed%s (seam 0x%012" PRIx64
+        " -> RX-tail cave 0x%012" PRIx64 ", fake lvl/prog/tier + acc on every "
         "fresh UserRecord)",
-        h->pid, seam, cave);
+        h->pid,
+        wired ? "" : " UNWIRED (gateway down - wd guards, wire upgrades)",
+        seam, cave);
   return true;
 }
 
-/* ---- cave #3: RN GetUserRecord catch hijack (v2) --------------------- */
+/* ---- cave #3: RN GetUserRecord catch hijack -------------------------- */
 /* see fake_offsets.h for the full rationale.  61 bytes:
  *   inc dword [rip+CNT]    DIAG: catch activations
  *   mov r15,[rip+d32]      <- UR_RN_PTR_OFF (ticker-published fake)
@@ -2622,7 +2610,7 @@ static void rn_build_cave(uint8_t *c, uint64_t cave_va, uint64_t slot_va,
  * (r15<-rax, r14<-r15, rdi<-r14), so the clobbering is invisible.
  * NOTE: mov r64,[rip+d32] is 7 bytes (3+4), not 8 - the short-jump
  * displacements were first generated from a wrong size table and
- * landed 2 bytes past the final jmp (v1 runtime bug). */
+ * landed 2 bytes past the final jmp (early runtime bug). */
 static void rn_build_splice(uint8_t *c, uint64_t cave_va, uint64_t unwrap_va,
                             uint64_t ret_va, uint64_t diag_kls_va,
                             uint64_t diag_obj_va, uint64_t exp_va,
@@ -2746,7 +2734,7 @@ static bool rn_install(struct mono_host *h, uint64_t klass) {
             h->pid);
       return false;
     }
-    intptr_t mb = kernel_dynlib_mapbase_addr(h->pid, hk);
+    intptr_t mb = ti_sdk_dynlib_mapbase_addr(h->pid, hk);
     if (mb <= 0) {
       plogf("rn pid=%d: RN mapbase lookup failed", h->pid);
       return false;
@@ -2757,6 +2745,12 @@ static bool rn_install(struct mono_host *h, uint64_t klass) {
   uint64_t seam = h->rn_base + RN_RVA_CATCHPATCH;
   uint64_t cave = h->map_ta + RN_CAVE_OFF;
   uint64_t slot = h->map_ta + UR_RN_PTR_OFF;
+  /* wire the seam page and the RW-padding page (cave + slot)
+   * BEFORE any byte is written - the mlock also faults the pages in,
+   * which retires the old "unreadable (not resident?)" wait */
+  if (!host_wire_locked(h, seam, RN_CATCH_LEN, "rn seam") ||
+      !host_wire_ta_rw_locked(h))
+    return false;
   static const uint8_t want[RN_CATCH_LEN] = {
       0x48, 0x89, 0x45, 0xc8, 0x48, 0x89, 0x45, 0xd8, 0x48, 0x8b, 0x45, 0x88};
   uint8_t orig[RN_CATCH_LEN], chk[RN_CAVE_LEN];
@@ -2834,7 +2828,7 @@ static bool rn_install(struct mono_host *h, uint64_t klass) {
   h->rn_slot_cur = 0;
   /* exec permission for the padding page (same kernel call as the merge
    * caves; the page is already RWX when mf is armed) */
-  if (kernel_mprotect(h->pid, (intptr_t)(cave & ~(uintptr_t)0xfff), 0x1000,
+  if (ti_sdk_mprotect(h->pid, (intptr_t)(cave & ~(uintptr_t)0xfff), 0x1000,
                       7) != 0) {
     plogf("rn pid=%d: mprotect RWX failed (cave page)", h->pid);
     return false;
@@ -2890,11 +2884,15 @@ static bool rn_install(struct mono_host *h, uint64_t klass) {
 }
 
 /* arm cave #4 - called from rn_install with cave #3 already armed (the
- * padding page is RWX by then: both caves share page 0xFF000) */
+ * padding page is wired RWX by then: both caves share the page) */
 static bool rn2_arm(struct mono_host *h, uint64_t klass, uint64_t fakep) {
   uint64_t seam2 = h->rn_base + RN_RVA_SPLICE;
   uint64_t cave2 = h->map_ta + RN2_CAVE_OFF;
   uint64_t unwrap = h->rn_base + RN_RVA_UNWRAP;
+  /* wire the splice seam page before the write (the cave page is
+   * covered by rn_install's ta-rw wire) */
+  if (!host_wire_locked(h, seam2, RN_SPLICE_LEN, "rn2 seam"))
+    return false;
   /* stock bytes: E8 rel32 -> the unwrap PLT stub (fully reconstructible,
    * so a previous run's E9 can be adopted without a backup) */
   uint8_t want[RN_SPLICE_LEN];
@@ -3017,8 +3015,7 @@ static bool rn2_arm(struct mono_host *h, uint64_t klass, uint64_t fakep) {
     plogf("rn2 pid=%d: seam verify failed", h->pid);
     return false;
   }
-  h->rn2_seam = seam2;
-  memcpy(h->rn2_orig, orig, sizeof(orig));
+  h->rn2_seam = seam2;  memcpy(h->rn2_orig, orig, sizeof(orig));
   h->rn2_ok = true;
   plogf("rn2 pid=%d: RN success splice armed (seam 0x%012" PRIx64
         " -> cave 0x%012" PRIx64 ", klass 0x%012" PRIx64
@@ -3169,6 +3166,10 @@ static bool rn5_arm(struct mono_host *h, uint64_t klass) {
   uint64_t seam5 = h->rn_base + RN_RVA_CONVERTER;
   uint64_t cave5 = h->map_ta + RN5_CAVE_OFF;
   uint64_t ret5 = h->rn_base + RN_RVA_CONVERTER + RN5_ORIG_LEN;
+  /* wire the converter seam page before the write (the cave page
+   * is covered by rn_install's ta-rw wire) */
+  if (!host_wire_locked(h, seam5, RN5_ORIG_LEN, "rn5 seam"))
+    return false;
   /* stock prologue: 14 bytes of pushes (fully reconstructible, so a
    * previous run's E9 can be adopted without a backup) */
   static const uint8_t want[RN5_ORIG_LEN] = {
@@ -3254,7 +3255,7 @@ static bool rn5_arm(struct mono_host *h, uint64_t klass) {
   }
   /* exec permission for the padding page (idempotent; cave #3 armed it
    * already, but rn5 can be (re-)armed on its own retry path) */
-  if (kernel_mprotect(h->pid, (intptr_t)(cave5 & ~(uintptr_t)0xfff), 0x1000,
+  if (ti_sdk_mprotect(h->pid, (intptr_t)(cave5 & ~(uintptr_t)0xfff), 0x1000,
                       7) != 0) {
     plogf("rn5 pid=%d: mprotect RWX failed (cave page)", h->pid);
     return false;
@@ -3447,7 +3448,11 @@ static bool rn_unarm(struct mono_host *h) {
 
 /* push the effective fake values into the block the cave reads */
 static void mf_set_fake(struct mono_host *h, const int32_t v[CF_SLOTS]) {
-  if (!h->mf_ok || memcmp(h->mf_cur, v, sizeof(h->mf_cur)) == 0)
+  /* map_ta guard - between a teardown dehook and the wd
+   * re-acquire the base is 0; without this check the "block write"
+   * would target VA ~0 every tick (silent fails + dmap noise) */
+  if (!h->mf_ok || !h->map_ta ||
+      memcmp(h->mf_cur, v, sizeof(h->mf_cur)) == 0)
     return;
   if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + MERGE_BLOCK_OFF), v,
                       7 * sizeof(int32_t)) != 0)
@@ -3476,6 +3481,7 @@ static void mf_restore(struct mono_host *h) {
     plogf("mf pid=%d: seam restore FAILED", h->pid);
   h->mf_ok = false;
   h->mf_seam = 0;
+  h->mf_unwired = false;
   memset(h->mf_cur, 0, sizeof(h->mf_cur));
   h->mf_acc_cur = 0;
   h->mf_acc_ptr = 0;
@@ -3489,350 +3495,319 @@ static void mf_restore(struct mono_host *h) {
       plogf("mf2 pid=%d: seam restore FAILED", h->pid);
     h->mf2_ok = false;
     h->mf2_seam = 0;
+    h->mf2_unwired = false;
   }
 }
 
 /* ------------------------------------------------------------------ */
-/* 0.6 slot-hook: PLT redirect at the GetOrCreate funnels (Дополнение 7) */
+/* SH entry detour at the GetOrCreate funnels (slot-hook retired)       */
 /*                                                                      */
 /* The .bss slots TA_SLOT_UR / TA_SLOT_TR are the ONE choke-point each  */
-/* for UserRecord / TitleRecord creation (8 call sites each).  The      */
-/* stubs below live in the TA .text RX tail (2026-11-22 rebuild-proof   */
-/* migration; see fake_offsets.h) and do: counter++, align the stack,   */
-/* call [SH_ORIG_*], then - only when the result is non-null, its       */
-/* klass matches and enable is set - rep-copy the effective fake image  */
-/* fields.  The cache stores the SAME object, so the fake is born into  */
-/* the cache: no external heap race, no monitoring loop.  Volatile-only */
-/* registers (rax/r10/r11/rsi/rdi/rcx), DF is clear at call boundaries  */
-/* (SysV), and the sub rsp,8 keeps the original body's stack alignment. */
-/* The klass compare reads TA's own runtime-filled slot (RVA_UR_KLASS_  */
-/* SLOT) for UR and the engine-written SH_KLS_TR for TR (0 = inert), so */
-/* a wrong funnel mapping degrades to a no-op, never to a bad write.    */
+/* for UserRecord / TitleRecord creation (8 call sites each) - but      */
+/* The engine NEVER writes them again (crash verdicts #9-#16: every     */
+/* engine VA in a slot eventually killed a host thread; see             */
+/* fake_offsets.h).  The hook is an in-image ENTRY DETOUR instead:      */
+/*   orig body entry:  EB F2 (jmp short body-12) -> pad stub            */
+/*   pad stub:         [push rbp][inc dword [rip+SH_CNT_*]]             */
+/*                     [jmp rel32 -> orig+1]                            */
+/* The first detour body sat in the zero-fill RX tail (0x75D00/0x75D80) */
+/* and crash #17 killed it there: a kernel memop walking the COLD tail  */
+/* page took a proxied SIGSEGV under a borrowed worker's nonsleeping    */
+/* lock.  The current stub lives in the alignment NOPs in front of each */
+/* body - the body's own hot page, file-backed, gate-checked before any */
+/* write.  The displaced prologue is ONE byte (push rbp): the stub is   */
+/* torn-fetch safe and a page drop refaults a consistent STOCK pad+entry*/
+/* pair from the file (the hook flaps, it never faults; the wd re-arms).*/
+/* Every caller (slot-following or direct) still reaches the original   */
+/* body through the detour; the counter stream is the only effect.      */
+/* The fake-on-birth wrapper is retired: mf2 already fakes lvl/prog/tier*/
+/* on every fresh record at its producer, mf covers the merges, and the */
+/* cf ticker re-asserts the cached objects every tick - the wrapper's   */
+/* third copy added no user-visible value (and its real-capture is      */
+/* retired with it; real.json keeps working from the stored values).    */
+/* The prologue is sanity-gated (55 48 8b ec 48 81 ec imm32 = push rbp; */
+/* mov rbp,rsp; sub rsp,imm32) and the pad is gate-checked against the  */
+/* exact NOP fill of the 11.20 build, so a module layout drift degrades */
+/* to "hook skipped", never to a bad patch. */
 
-static uint8_t sh_ur_stub[0x80];
-static uint8_t sh_tr_stub[0x70];
-/* emitted lengths (sh_build_stubs): the arrays are rounded up to a
- * power-friendly size, but write/read-back must touch EXACTLY what was
- * emitted - UR 0x78 emitted in a 0x80 slot and the trailing zero tail
- * of the array overlaps the TR stub's RX-tail slot (SH_TR_CODE_OFF =
- * 0x75D80) if written blindly. */
-static size_t sh_ur_len, sh_tr_len;
-static bool sh_built;
+static uint8_t sh_ur_stub[SH_STUB_LEN];
+static uint8_t sh_tr_stub[SH_STUB_LEN];
 
-/* rip-relative disp32 helper: every address is module-relative, the
- * mapbase cancels out, so the same bytes arm every host */
-#define SH_RIP32(buf, o, target, stub_off)                                     \
+/* rip-relative disp32 helper for the pad stub: everything is INSIDE the
+ * TA image (the stub in the body's page, the counter in the RW block),
+ * so the one disp32 is a few hundred KB.  The arithmetic takes the
+ * actual stub VA (stub_va) because the two funnels live on different
+ * body addresses; sh_build_detour is per-host and passes the effective
+ * VAs.  A displacement that would not fit int32 sets sh_disp_clipped
+ * and the caller refuses to arm (a wrapping disp would fault). */
+static bool sh_disp_clipped;
+
+#define SH_RIP32(buf, o, target, stub_va)                                      \
   do {                                                                         \
-    int32_t sh_d_ = (int32_t)((int64_t)(target) -                              \
-                              (int64_t)((stub_off) + (o) + 4));                \
+    int64_t sh_d64_ =                                                          \
+        (int64_t)((uint64_t)h->map_ta + (uint64_t)(target)) -                  \
+        ((int64_t)(stub_va) + (int64_t)((o) + 4));                             \
+    if (sh_d64_ < INT32_MIN || sh_d64_ > INT32_MAX)                            \
+      sh_disp_clipped = true;                                                  \
+    int32_t sh_d_ = (int32_t)sh_d64_;                                          \
     memcpy((buf) + (o), &sh_d_, 4);                                            \
     (o) += 4;                                                                  \
   } while (0)
 
-/* same, for the 83 /7 ib forms (cmp [rip+d32], imm8): the imm8 sits
- * AFTER the disp32, so the displacement resolves against the END of
- * the whole instruction - one byte further than SH_RIP32 assumes.
- * Using SH_RIP32 there reads [target+1] (bytes 1..3 of the dword plus
- * the next field's low byte) - for the enable gate that meant "always
- * zero".  Every imm8 form in the stubs MUST use this macro. */
-#define SH_RIP32I(buf, o, target, stub_off)                                    \
-  do {                                                                         \
-    int32_t sh_d_ = (int32_t)((int64_t)(target) -                              \
-                              (int64_t)((stub_off) + (o) + 5));                \
-    memcpy((buf) + (o), &sh_d_, 4);                                            \
-    (o) += 4;                                                                  \
-  } while (0)
+/* per-host pad stub builder: emit [push rbp][inc dword [rip+SH_CNT_*]]
+ * [jmp rel32 -> orig+1] into the 12 bytes of NOP fill in front of the
+ * body (orig).  The displaced prologue is exactly body[0] = push rbp
+ * (the gate below pins body[0..6]); the jmp-back rel32 is the constant
+ * +1 because the jmp instruction ends exactly at the body. */
+static bool sh_build_detour(struct mono_host *h, int t, uint64_t orig) {
+  uint8_t *buf = t == 0 ? sh_ur_stub : sh_tr_stub;
+  uint64_t stub_va = orig - SH_STUB_LEN;
+  uint64_t cnt_off = t == 0 ? SH_CNT_UR : SH_CNT_TR;
+  static const int32_t back1 = 1;
+  size_t o = 0;
 
-/* same, for the C7 /0 id32 form (mov dword [rip+d32],imm32): the imm32
- * (4B) sits after the disp32, so rip resolves 8 past the disp32
- * position (insn total 10 = 2 opcode + 4 disp + 4 imm). */
-#define SH_RIP32W(buf, o, target, stub_off)                                    \
-  do {                                                                         \
-    int32_t sh_d_ = (int32_t)((int64_t)(target) -                              \
-                              (int64_t)((stub_off) + (o) + 8));                \
-    memcpy((buf) + (o), &sh_d_, 4);                                            \
-    (o) += 4;                                                                  \
-  } while (0)
-
-static void sh_build_stubs(void) {
-  size_t o, j0, j1, j2, j3, j4, j5, done;
-
-  /* ---- UserRecord stub ---- */
-  o = 0;
-  sh_ur_stub[o++] = 0xFF;
-  sh_ur_stub[o++] = 0x05; /* inc dword [rip+SH_CNT_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_CNT_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x83;
-  sh_ur_stub[o++] = 0xEC;
-  sh_ur_stub[o++] = 0x08; /* sub rsp,8 - keep the body's alignment */
-  sh_ur_stub[o++] = 0xFF;
-  sh_ur_stub[o++] = 0x15; /* call qword [rip+SH_ORIG_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_ORIG_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x85;
-  sh_ur_stub[o++] = 0xC0; /* test rax,rax */
-  /* gate order: enable is checked BEFORE the [rax] deref, plus two rax
-   * plausibility guards - while inert the stub is a pure trampoline
-   * (zero game-visible reads), and a wrong funnel mapping degrades to
-   * a passthrough even while enabled (garbage rax never derefs) */
-  j0 = o;
-  sh_ur_stub[o++] = 0x74;
-  sh_ur_stub[o++] = 0; /* je done (null result) */
-  sh_ur_stub[o++] = 0x83;
-  sh_ur_stub[o++] = 0x3D; /* cmp dword [rip+SH_EN_UR],0 - imm8 AFTER the
-                           * disp32: must use SH_RIP32I */
-  SH_RIP32I(sh_ur_stub, o, SH_EN_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0x00;
-  j1 = o;
-  sh_ur_stub[o++] = 0x74;
-  sh_ur_stub[o++] = 0; /* je done (fake disabled -> pure trampoline) */
-  sh_ur_stub[o++] = 0xA8;
-  sh_ur_stub[o++] = 0x07; /* test al,7 - mono objects are 8-aligned */
-  j2 = o;
-  sh_ur_stub[o++] = 0x75;
-  sh_ur_stub[o++] = 0; /* jne done (rax is not an object) */
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x3D;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x10;
-  sh_ur_stub[o++] = 0x00; /* cmp rax,0x100000 (floor) */
-  j3 = o;
-  sh_ur_stub[o++] = 0x72;
-  sh_ur_stub[o++] = 0; /* jb done (rax implausible) */
-  sh_ur_stub[o++] = 0x4C;
-  sh_ur_stub[o++] = 0x8B;
-  sh_ur_stub[o++] = 0x50;
-  sh_ur_stub[o++] = 0x00; /* mov r10,[rax] - klass */
-  sh_ur_stub[o++] = 0x4C;
-  sh_ur_stub[o++] = 0x3B;
-  sh_ur_stub[o++] = 0x15; /* cmp r10,[rip+RVA_UR_KLASS_SLOT] */
-  SH_RIP32(sh_ur_stub, o, RVA_UR_KLASS_SLOT, SH_UR_CODE_OFF);
-  j4 = o;
-  sh_ur_stub[o++] = 0x75;
-  sh_ur_stub[o++] = 0; /* jne done (not a UserRecord) */
-  /* real-capture (37B): stash the genuine +0x18..+0x33 (28B) into
-   * SH_REAL_UR and raise SH_CAP_UR BEFORE the fake copy - the payload
-   * walk picks it up and writes real.json.  Flag-gated (once per fresh
-   * birth); rax is only read, rsi/rdi/rcx are re-initialised by the
-   * fake copy below. */
-  sh_ur_stub[o++] = 0x83;
-  sh_ur_stub[o++] = 0x3D; /* cmp dword [rip+SH_CAP_UR],0 */
-  SH_RIP32I(sh_ur_stub, o, SH_CAP_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0x00;
-  j5 = o;
-  sh_ur_stub[o++] = 0x75;
-  sh_ur_stub[o++] = 0; /* jne skip (already captured) */
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x8D;
-  sh_ur_stub[o++] = 0x70;
-  sh_ur_stub[o++] = 0x18; /* lea rsi,[rax+0x18] */
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x8D;
-  sh_ur_stub[o++] = 0x3D; /* lea rdi,[rip+SH_REAL_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_REAL_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0xB9;
-  sh_ur_stub[o++] = 28;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00; /* mov ecx,28 */
-  sh_ur_stub[o++] = 0xF3;
-  sh_ur_stub[o++] = 0xA4; /* rep movsb (the real 28B) */
-  sh_ur_stub[o++] = 0xC7;
-  sh_ur_stub[o++] = 0x05; /* mov dword [rip+SH_CAP_UR],1 */
-  SH_RIP32W(sh_ur_stub, o, SH_CAP_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0x01;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[j5 + 1] = (uint8_t)(o - (j5 + 2));
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x8D;
-  sh_ur_stub[o++] = 0x35; /* lea rsi,[rip+SH_FAKE_UR] */
-  SH_RIP32(sh_ur_stub, o, SH_FAKE_UR, SH_UR_CODE_OFF);
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x8D;
-  sh_ur_stub[o++] = 0x78;
-  sh_ur_stub[o++] = 0x18; /* lea rdi,[rax+0x18] */
-  sh_ur_stub[o++] = 0xB9;
-  sh_ur_stub[o++] = 28;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00;
-  sh_ur_stub[o++] = 0x00; /* mov ecx,28 */
-  sh_ur_stub[o++] = 0xF3;
-  sh_ur_stub[o++] = 0xA4; /* rep movsb (28B: pt/gd/sv/br + lvl/prog/tier,
-                           * block is pre-permuted to record order) */
-  done = o;
-  sh_ur_stub[j0 + 1] = (uint8_t)(done - (j0 + 2));
-  sh_ur_stub[j1 + 1] = (uint8_t)(done - (j1 + 2));
-  sh_ur_stub[j2 + 1] = (uint8_t)(done - (j2 + 2));
-  sh_ur_stub[j3 + 1] = (uint8_t)(done - (j3 + 2));
-  sh_ur_stub[j4 + 1] = (uint8_t)(done - (j4 + 2));
-  sh_ur_stub[o++] = 0x48;
-  sh_ur_stub[o++] = 0x83;
-  sh_ur_stub[o++] = 0xC4;
-  sh_ur_stub[o++] = 0x08; /* add rsp,8 */
-  sh_ur_stub[o++] = 0xC3;
-  if (o > sizeof(sh_ur_stub))
-    return; /* cannot happen (115B); keeps the array sized honestly */
-  sh_ur_len = o; /* exact emitted size - sh_try_locked writes/verifies
-                  * only these bytes (the array tail overlaps the TR
-                  * stub's slot and must never reach the host) */
-
-  /* ---- TitleRecord stub (inert until SH_KLS_TR != 0) ---- */
-  o = 0;
-  sh_tr_stub[o++] = 0xFF;
-  sh_tr_stub[o++] = 0x05; /* inc dword [rip+SH_CNT_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_CNT_TR, SH_TR_CODE_OFF);
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x83;
-  sh_tr_stub[o++] = 0xEC;
-  sh_tr_stub[o++] = 0x08; /* sub rsp,8 */
-  sh_tr_stub[o++] = 0xFF;
-  sh_tr_stub[o++] = 0x15; /* call qword [rip+SH_ORIG_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_ORIG_TR, SH_TR_CODE_OFF);
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x85;
-  sh_tr_stub[o++] = 0xC0; /* test rax,rax */
-  /* same gate order as UR; the SH_KLS_TR==0 gate (= inert) also exits
-   * before the deref, so a disabled TR hook never touches game memory */
-  j0 = o;
-  sh_tr_stub[o++] = 0x74;
-  sh_tr_stub[o++] = 0; /* je done (null result) */
-  sh_tr_stub[o++] = 0x83;
-  sh_tr_stub[o++] = 0x3D; /* cmp dword [rip+SH_EN_TR],0 */
-  SH_RIP32I(sh_tr_stub, o, SH_EN_TR, SH_TR_CODE_OFF);
-  sh_tr_stub[o++] = 0x00;
-  j1 = o;
-  sh_tr_stub[o++] = 0x74;
-  sh_tr_stub[o++] = 0; /* je done */
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x83;
-  sh_tr_stub[o++] = 0x3D; /* cmp qword [rip+SH_KLS_TR],0 */
-  SH_RIP32I(sh_tr_stub, o, SH_KLS_TR, SH_TR_CODE_OFF);
-  sh_tr_stub[o++] = 0x00;
-  j2 = o;
-  sh_tr_stub[o++] = 0x74;
-  sh_tr_stub[o++] = 0; /* je done (klass not taught yet) */
-  sh_tr_stub[o++] = 0xA8;
-  sh_tr_stub[o++] = 0x07; /* test al,7 */
-  j3 = o;
-  sh_tr_stub[o++] = 0x75;
-  sh_tr_stub[o++] = 0; /* jne done */
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x3D;
-  sh_tr_stub[o++] = 0x00;
-  sh_tr_stub[o++] = 0x00;
-  sh_tr_stub[o++] = 0x10;
-  sh_tr_stub[o++] = 0x00; /* cmp rax,0x100000 */
-  j4 = o;
-  sh_tr_stub[o++] = 0x72;
-  sh_tr_stub[o++] = 0; /* jb done */
-  sh_tr_stub[o++] = 0x4C;
-  sh_tr_stub[o++] = 0x8B;
-  sh_tr_stub[o++] = 0x50;
-  sh_tr_stub[o++] = 0x00; /* mov r10,[rax] */
-  sh_tr_stub[o++] = 0x4C;
-  sh_tr_stub[o++] = 0x3B;
-  sh_tr_stub[o++] = 0x15; /* cmp r10,[rip+SH_KLS_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_KLS_TR, SH_TR_CODE_OFF);
-  j5 = o;
-  sh_tr_stub[o++] = 0x75;
-  sh_tr_stub[o++] = 0; /* jne done */
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x8D;
-  sh_tr_stub[o++] = 0x35; /* lea rsi,[rip+SH_FAKE_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_FAKE_TR, SH_TR_CODE_OFF);
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x8D;
-  sh_tr_stub[o++] = 0x78;
-  sh_tr_stub[o++] = 0x20; /* lea rdi,[rax+0x20] */
-  sh_tr_stub[o++] = 0xB9;
-  sh_tr_stub[o++] = 20;
-  sh_tr_stub[o++] = 0x00;
-  sh_tr_stub[o++] = 0x00;
-  sh_tr_stub[o++] = 0x00; /* mov ecx,20 */
-  sh_tr_stub[o++] = 0xF3;
-  sh_tr_stub[o++] = 0xA4; /* rep movsb (pt gd sv br progress) */
-  sh_tr_stub[o++] = 0x44;
-  sh_tr_stub[o++] = 0x8B;
-  sh_tr_stub[o++] = 0x1D; /* mov r11d,[rip+SH_HID_TR] */
-  SH_RIP32(sh_tr_stub, o, SH_HID_TR, SH_TR_CODE_OFF);
-  sh_tr_stub[o++] = 0x44;
-  sh_tr_stub[o++] = 0x88;
-  sh_tr_stub[o++] = 0x58;
-  sh_tr_stub[o++] = 0x34; /* mov [rax+0x34],r11b (byte store) */
-  done = o;
-  sh_tr_stub[j0 + 1] = (uint8_t)(done - (j0 + 2));
-  sh_tr_stub[j1 + 1] = (uint8_t)(done - (j1 + 2));
-  sh_tr_stub[j2 + 1] = (uint8_t)(done - (j2 + 2));
-  sh_tr_stub[j3 + 1] = (uint8_t)(done - (j3 + 2));
-  sh_tr_stub[j4 + 1] = (uint8_t)(done - (j4 + 2));
-  sh_tr_stub[j5 + 1] = (uint8_t)(done - (j5 + 2));
-  sh_tr_stub[o++] = 0x48;
-  sh_tr_stub[o++] = 0x83;
-  sh_tr_stub[o++] = 0xC4;
-  sh_tr_stub[o++] = 0x08; /* add rsp,8 */
-  sh_tr_stub[o++] = 0xC3;
-  if (o > sizeof(sh_tr_stub))
-    return;
-  sh_tr_len = o; /* exact emitted size (same reason as sh_ur_len) */
-
-  sh_built = true;
+  sh_disp_clipped = false;
+  buf[o++] = 0x55; /* displaced push rbp (body[0]) */
+  buf[o++] = 0xFF;
+  buf[o++] = 0x05; /* inc dword [rip+SH_CNT_*] */
+  SH_RIP32(buf, o, cnt_off, stub_va);
+  if (sh_disp_clipped)
+    return false;
+  buf[o++] = 0xE9; /* jmp rel32 -> orig+1 (constant +1: this jmp ends
+                    * exactly at the body) */
+  memcpy(buf + o, &back1, 4);
+  o += 4;
+  if (o != SH_STUB_LEN)
+    return false; /* emission drift guard */
+  memcpy(t == 0 ? h->sh_ur_img : h->sh_tr_img, buf, o);
+  return true;
 }
 
-/* arm (or retry arming) the slot redirects.  Idempotent and cheap once
- * fully armed (three bool checks).  The stubs are transparent until the
- * ticker raises SH_EN_UR, so arming during the 0.5.2 hold follows the
- * mf-cave regime: code present, values inert. */
+/* arm (or retry arming) the entry detours.  Idempotent and cheap once
+ * fully armed.  The slots are NEVER written by this generation: a slot
+ * found pointing at a retired stub (an older payload generation) is
+ * healed back to the stock body first - the stock body VA comes from
+ * the block's saved orig (which survives in the host) or nowhere.
+ * The hook itself is a 2-byte EB F2 at the body entry (stock bytes
+ * saved for /restore) into the NOP fill in front of the body, so every
+ * reader of the slot - kernel-context readers included - keeps
+ * dereferencing a real, resident function. */
+/* park = restore the stock entry bytes and the alignment-NOP
+ * pad, then drop the armed state.  The pad page must carry NO engine
+ * bytes at all (the reader that killed ShellUI reads exactly this
+ * pad); everything needed (the saved stock bytes + the known NOP
+ * fill) is already in the host state / statics.  A failed write keeps
+ * the slot flagged armed so the next pass retries (a silently-live
+ * unpinned hook would be the worst state to leave behind). */
+static void sh_disarm_locked(struct mono_host *h) {
+  static const uint8_t k_pad[SH_STUB_LEN] = {0x66, 0x66, 0x66, 0x2E, 0x0F,
+                                             0x1F, 0x84, 0x00, 0x00, 0x00,
+                                             0x00, 0x00};
+  bool all_ok = true;
+  for (int t = 0; t < 2; t++) {
+    if (!h->sh_armed[t])
+      continue;
+    if (proc_write_dmap(h->pid, (uintptr_t)h->sh_orig[t],
+                        h->sh_entry_stock[t], 2) == 0 &&
+        proc_write_dmap(h->pid, (uintptr_t)h->sh_stub_va[t], k_pad,
+                        SH_STUB_LEN) == 0) {
+      plogf("sh pid=%d: %s detour parked - stock entry + NOP pad restored",
+            h->pid, t == 0 ? "UR" : "TR");
+      h->sh_armed[t] = false;
+    } else {
+      all_ok = false;
+      plogf("sh pid=%d: %s detour park write failed (retry next pass)",
+            h->pid, t == 0 ? "UR" : "TR");
+    }
+  }
+  if (all_ok)
+    h->sh_ok = false;
+}
+
+/* heal a STALE detour a previous engine generation left behind
+ * (engine /quit + relaunch while ShellUI kept running - the fresh host
+ * struct starts unarmed, so sh_disarm_locked never runs for it, and
+ * the arm path that recognizes our patch is behind the park gate).
+ * The patch is recognized exactly like the arm path does (EB F2 at the
+ * slot-resolved body entry; a compiler never opens a function with a
+ * backwards jmp).  Silent when the entry is stock/foreign (the normal
+ * case); one log line per healed slot; write failures retry next pass
+ * (entry first, pad second - a restored entry makes the pad inert). */
+static void sh_park_stale_locked(struct mono_host *h) {
+  static const uint64_t slot_off[2] = {TA_SLOT_UR, TA_SLOT_TR};
+  static const uint8_t k_patch[2] = {0xEB, 0xF2};
+  static const uint8_t k_stock[2] = {0x55, 0x48};
+  static const uint8_t k_pad[SH_STUB_LEN] = {0x66, 0x66, 0x66, 0x2E, 0x0F,
+                                             0x1F, 0x84, 0x00, 0x00, 0x00,
+                                             0x00, 0x00};
+  static const char *sh_name[2] = {"UR", "TR"};
+
+  for (int t = 0; t < 2; t++) {
+    uint64_t v;
+    uint8_t e[2], rb[2];
+    if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &v) != 0)
+      return;
+    if (!(v >= h->map_ta + TA_TEXT_LO && v < h->map_ta + TA_TEXT_HI))
+      continue; /* unresolved/foreign slot - nothing of ours to heal */
+    if (proc_read_dmap(h->pid, (uintptr_t)v, e, sizeof(e)) != 0)
+      continue; /* body not resident - retry on the next pass */
+    if (e[0] != k_patch[0] || e[1] != k_patch[1])
+      continue; /* stock or foreign entry - nothing of ours */
+    if (proc_write_dmap(h->pid, (uintptr_t)v, k_stock, 2) != 0 ||
+        proc_read_dmap(h->pid, (uintptr_t)v, rb, sizeof(rb)) != 0 ||
+        rb[0] != k_stock[0] || rb[1] != k_stock[1])
+      continue; /* write did not stick - retry on the next pass */
+    if (proc_write_dmap(h->pid, (uintptr_t)(v - SH_STUB_LEN), k_pad,
+                        SH_STUB_LEN) != 0)
+      plogf("sh pid=%d: %s stale detour parked - entry restored but the "
+            "NOP pad write failed (pad stays inert: nothing jumps to it)",
+            h->pid, sh_name[t]);
+    else
+      plogf("sh pid=%d: %s stale detour from a previous engine generation "
+            "parked - stock entry + NOP pad restored", h->pid, sh_name[t]);
+  }
+}
+
+/* pad/body page pin retry.  The arm-time pin (inside the arm
+ * block in sh_try_locked) fires ONCE, and host_wire_locked returns
+ * false SILENTLY while the kstuff gateway is down.  The
+ * recurrence proved that hole: UR armed at 13s, the gateway came up at
+ * 15s ("KSTUFF: ... NOT AVAILABLE (try #1, retry in 15s)"), the pin
+ * never engaged, the pad page was evicted and the identical op-17
+ * pad+1 proxied exception killed ShellUI at 27s.  This retry runs on
+ * every sh pass until the wire cache holds the page (then it is a
+ * cache no-op).  The fresh dmap read proves residency immediately
+ * before the mlock - never lock a cold page (crash-#17 lesson); an
+ * evicted pad is skipped and retried on a later pass (hook execution
+ * refaults the page, so a resident window comes quickly). */
+static void sh_pin_retry_locked(struct mono_host *h) {
+  if (!h->sh_ok || !(h->sh_armed[0] || h->sh_armed[1]))
+    return;
+  for (int t = 0; t < 2; t++) {
+    uint8_t rb[SH_STUB_LEN];
+    if (!h->sh_armed[t])
+      continue;
+    if (proc_read_dmap(h->pid, (uintptr_t)h->sh_stub_va[t], rb,
+                       sizeof(rb)) != 0) {
+      /* evicted right now - skip; execution refaults it soon */
+      if (!h->sh_pin_wait_logged) {
+        h->sh_pin_wait_logged = true;
+        plogf("sh pid=%d: %s pad pin pending - pad not resident yet "
+              "(will retry)",
+              h->pid, t == 0 ? "UR" : "TR");
+      }
+      continue;
+    }
+    if (!kstuff_ready()) {
+      if (!h->sh_pin_wait_logged) {
+        h->sh_pin_wait_logged = true;
+        plogf("sh pid=%d: %s pad pin pending - kstuff gate not ready "
+              "(will retry)",
+              h->pid, t == 0 ? "UR" : "TR");
+      }
+      return; /* the gate is down for both slots - retry next pass */
+    }
+    if (host_wire_locked(h, h->sh_stub_va[t], SH_STUB_LEN, "sh pad/body"))
+      return; /* wired (or cache hit) - both pads share the page */
+  }
+}
+
 static void sh_try_locked(struct mono_host *h) {
   static const uint8_t sig[2][5] = {TA_THUNK_SIG_UR, TA_THUNK_SIG_TR};
   static const uint64_t slot_off[2] = {TA_SLOT_UR, TA_SLOT_TR};
-  static const uint64_t thunk_off[2] = {TA_THUNK_UR, TA_THUNK_TR};
-  static const uint64_t stub_off[2] = {SH_UR_CODE_OFF, SH_TR_CODE_OFF};
-  /* retired RW-page stub addresses (pre-RX-tail payloads): a live host
-   * updated without a ShellUI restart still has its slots pointed there */
-  static const uint64_t legacy_stub_off[2] = {SH_UR_OFF, SH_TR_OFF};
+  static const uint64_t cave_off[2] = {SH_UR_CODE_OFF, SH_TR_CODE_OFF};
   static const uint64_t orig_off[2] = {SH_ORIG_UR, SH_ORIG_TR};
+  static const uint64_t thunk_off[2] = {TA_THUNK_UR, TA_THUNK_TR};
+  /* retired stub addresses a live host can still point at (healed to
+   * stock below): [0] = the old file-backed RX-tail wrappers,
+   * [1] = the RW-padding stubs of even older payloads; the anon home /
+   * cave-home era slots sit in the CAVE_HOME_HINT range */
+  static const uint64_t legacy_stub_off[2][2] = {
+      {SH_UR_CODE_OFF, SH_UR_OFF}, {SH_TR_CODE_OFF, SH_TR_OFF}};
+  /* pinned-build prologue: push rbp; mov rbp,rsp; sub rsp,imm32 - the
+   * form both funnels share on 11.20 (UR verified against the live
+   * body dump: 55 48 8b ec 48 81 ec a0 00 00 00).  Only body[0] is
+   * displaced by the pad stub; the rest pins the build.   */
+  static const uint8_t k_pro[7] = {0x55, 0x48, 0x8B, 0xEC, 0x48, 0x81, 0xEC};
+  /* the stock first two entry bytes (gate-pinned below) and the exact
+   * alignment NOP fill the 11.20 build puts in front of BOTH GetOrCreate
+   * bodies (file-backed, verified in the decrypted sprx @0x33034 and
+   * @0x33BC4: 66 66 66 2e 0f 1f 84 00 00 00 00 00) */
+  static const uint8_t k_stock2[2] = {0x55, 0x48};
+  static const uint8_t k_pad[SH_STUB_LEN] = {0x66, 0x66, 0x66, 0x2E, 0x0F,
+                                             0x1F, 0x84, 0x00, 0x00, 0x00,
+                                             0x00, 0x00};
   static const char *sh_name[2] = {"UR", "TR"};
 
   if (h->dead || !h->map_ta)
     return;
+
+  /* the SH detour is PARKED by default (death trio #18/#20/#21
+   * - the pad page kills ShellUI whichever way we harden it).  This
+   * gate deliberately sits BEFORE the "hooks" kill-switch: parking
+   * REMOVES engine bytes (a heal), it installs nothing, so it must
+   * work even in pure-observer mode.  Two heal sources: hosts this
+   * generation armed (sh toggled 1 -> 0 at runtime), and - with a
+   * fresh host struct - a STALE detour a previous engine generation
+   * left in a ShellUI that kept running (engine /quit + relaunch
+   * without a console reboot; the struct starts unarmed, so without
+   * the stale scan the patch would stay live and UNWIRED - the exact
+   * state that killed #18/#20).  The fake values live in mf/mf2/cf/rn
+   * and are unaffected.  config "sh":true / GET /sh?v=1 re-arms. */
+  if (!g_sh_want) {
+    if (h->sh_armed[0] || h->sh_armed[1]) {
+      if (host_sane(h))
+        sh_disarm_locked(h);
+      return;
+    }
+    if (host_sane(h))
+      sh_park_stale_locked(h);
+    return;
+  }
+
+  if (!g_hooks_want)
+    return; /* kill-switch "hooks": pure observer - no detour code */
+
+  /* zombie/stale vmspace must never see a write (hard lesson)       */
+  if (!host_sane(h))
+    return;
+  /* keep the pad/body page pinned on EVERY pass, not only at
+   * arm time - the recurrence armed at 13s while the kstuff
+   * gateway was still down (up at 15s), the arm-time pin silently
+   * no-oped and the unpinned page was killed at 27s exactly like
+   * death #18.  Runs before the fully-armed early-out so an armed
+   * host keeps re-checking; a cache hit makes it free. */
+  sh_pin_retry_locked(h);
   if (h->sh_ok && h->sh_armed[0] && h->sh_armed[1])
     return; /* fully armed - per-tick work happens in sh_push_locked */
 
-  /* zombie/stale vmspace must never see a write (2026-11-15 lesson);
-   * fully-armed hosts exit above, so this only runs while arming - the
-   * hold branch has no host_sane gate of its own */
-  if (!host_sane(h))
-    return;
+  /* Wire policy (death #18): the pad/body page IS pinned
+   * while the detour is armed (the entire detour is PARKED by default
+   * parked by default - see g_sh_want) -
+   * at arm time, right after a stub write+readback has PROVEN residency
+   * (an mlock that has to populate a cold page was the crash-#17 kill),
+   * AND on every pass by sh_pin_retry_locked (the arm-time
+   * attempt can land before the kstuff gateway is up and silently
+   * no-op - the recurrence).  Reason: a FOREIGN syscall-601
+   * op-17 memop read of
+   * the pad stub faulted on the EVICTED pad page and the kernel proxied
+   * the fault into a borrowed ShellUI worker whose nonsleeping lock
+   * made it fatal ("proxied exception", si_addr = pad+1).  Death #21
+   * later falsified the protective value of the wire - ShellUI died on
+   * the WIRED pad page 12s after "sh pad/body wired" (the gate mlock
+   * is a placebo or hostile to the proxied-memop copyin), which is why
+   * the whole detour is parked by default; this pin only hardens the
+   * opt-in diagnostics path (sh=true).  A clean drop (wire=0 / engine
+   * off) still refaults the page from the
+   * file as a consistent STOCK pad+entry pair.  The counters need no
+   * wire: the engine's block writes are PTE-validated dmap ops and the
+   * in-process `inc` faults normally (sleepable userland fault). */
 
-  if (!sh_built)
-    sh_build_stubs();
-  if (!sh_built)
-    return;
-
-  /* thunk sanity: the engine is compiled against one TA build (11.20);
-   * a different firmware layout must never get our redirects */
-  for (int t = 0; t < 2; t++) {
-    uint8_t tb[5];
-    if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + thunk_off[t]), tb,
-                       sizeof(tb)) != 0 ||
-        memcmp(tb, sig[t], sizeof(tb)) != 0) {
-      if (!h->sh_sig_logged) {
-        h->sh_sig_logged = true;
-        plogf("sh pid=%d: thunk @0x%05llx signature mismatch - module "
-              "layout differs, slot-hook not installed",
-              h->pid, (unsigned long long)thunk_off[t]);
-      }
-      return;
-    }
-  }
-
-  if (!h->sh_ok) {
-    /* fresh install: neutralize everything the stubs read (the orig
-     * slots are written per-slot below) */
+  if (!h->sh_block_zeroed) {
+    /* fresh install: neutralize everything a previous generation's
+     * stub may still read (the retired wrapper read enable/fake/real
+     * fields; the detour touches only the counters) and reset the
+     * counters so a re-arm's first fill log line shows no stale +N */
     static const uint32_t zero32;
     static const uint64_t zero64;
     static const uint8_t zero28[28];
@@ -3849,193 +3824,296 @@ static void sh_try_locked(struct mono_host *h) {
                         sizeof(zero20)) != 0 ||
         proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_HID_TR), &zero32,
                         4) != 0 ||
-        /* real-capture scratch: a fresh install starts the capture cycle
-         * from zero (no pending real values, flag down) */
         proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_REAL_UR), zero28,
                         sizeof(zero28)) != 0 ||
         proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_CAP_UR), &zero32,
                         4) != 0 ||
-        /* counters too: after a re-arm the first fill log line must not
-         * show a stale "+N" jump left over from the previous run */
         proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_CNT_UR), &zero64,
                         8) != 0)
       return; /* unreadable host - retry on the next tick */
-    /* no kernel_mprotect anymore (2026-11-22): the stub CODE moved into
-     * the .text RX tail (already executable, rebuild-proof - see
-     * fake_offsets.h); the data block stays on the RW page where dmap
-     * writes do not care about protections */
-    /* RX-tail layout guard: the stub areas must read all-zero (fresh
-     * module) or already match our own bytes (re-arm on a live host) */
-    if (!rx_area_ok(h, h->map_ta + SH_UR_CODE_OFF, sh_ur_stub, sh_ur_len,
-                    "sh") ||
-        !rx_area_ok(h, h->map_ta + SH_TR_CODE_OFF, sh_tr_stub, sh_tr_len,
-                    "sh"))
+    h->sh_block_zeroed = true;
+  }
+
+  /* thunk sanity: the engine is compiled against one TA build (11.20);
+   * a different firmware layout must never get our detours */
+  for (int t = 0; t < 2; t++) {
+    uint8_t tb[5];
+    if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + thunk_off[t]), tb,
+                       sizeof(tb)) != 0 ||
+        memcmp(tb, sig[t], sizeof(tb)) != 0) {
+      if (!h->sh_sig_logged) {
+        h->sh_sig_logged = true;
+        plogf("sh pid=%d: thunk @0x%05llx signature mismatch - module "
+              "layout differs, entry detour not installed",
+              h->pid, (unsigned long long)thunk_off[t]);
+      }
       return;
-    /* write + verify the EXACT emitted lengths: the arrays are padded
-     * (0x80/0x70) and the UR array's zero tail would overlap the TR
-     * stub's slot and corrupt the read-back compare */
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_UR_CODE_OFF),
-                        sh_ur_stub, sh_ur_len) != 0 ||
-        proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_TR_CODE_OFF),
-                        sh_tr_stub, sh_tr_len) != 0)
-      return;
-    {
-      uint8_t rb[0x80];
-      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + SH_UR_CODE_OFF), rb,
-                         sh_ur_len) != 0 ||
-          memcmp(rb, sh_ur_stub, sh_ur_len) != 0)
-        return;
     }
-    {
-      uint8_t rb[0x80];
-      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + SH_TR_CODE_OFF), rb,
-                         sh_tr_len) != 0 ||
-          memcmp(rb, sh_tr_stub, sh_tr_len) != 0)
-        return;
-    }
-    memset(h->sh_cur, 0, sizeof(h->sh_cur));
-    h->sh_en_cur[0] = false;
-    h->sh_en_cur[1] = false;
-    h->sh_cnt_seen[0] = 0;
-    h->sh_cnt_seen[1] = 0;
-    h->sh_ok = true;
-    plogf("sh pid=%d: RX stubs written (UR @0x%05llx, TR @0x%05llx), "
-          "slots pending",
-          h->pid, (unsigned long long)SH_UR_CODE_OFF,
-          (unsigned long long)SH_TR_CODE_OFF);
   }
 
   for (int t = 0; t < 2; t++) {
-    uint64_t v, stub_va = h->map_ta + stub_off[t], orig;
-    uint8_t body[16];
-    if (h->sh_armed[t])
+    uint64_t v, orig;
+    uint8_t body[16], pad[SH_STUB_LEN];
+    bool plausible;
+
+    if (h->sh_ok && h->sh_armed[t])
       continue;
     if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &v) != 0)
       return;
-    if (v == stub_va || v == h->map_ta + legacy_stub_off[t]) {
-      /* a previous engine run left the redirect live: adopt it (the
-       * data block with the saved orig survives in the host).  legacy =
-       * a pre-RX-tail payload pointed the slot at the retired RW-page
-       * stub (0xFFB00/0xFFB78) - re-point it at the RX-tail stub. */
+    orig = v;
+    plausible = v >= h->map_ta + TA_TEXT_LO && v < h->map_ta + TA_TEXT_HI;
+    if (!plausible) {
+      /* heal a slot this engine's older generations redirected */
+      bool was_ours =
+          v >= CAVE_HOME_HINT && v < CAVE_HOME_HINT + CAVE_HOME_LEN;
+      for (int k = 0; k < 2 && !was_ours; k++)
+        was_ours = v == h->map_ta + legacy_stub_off[t][k];
+      if (!was_ours) {
+        /* unresolved (0 / 0xFFFF..) or foreign - never write blind;
+         * retry on the next tick */
+        if (!h->sh_wait_logged) {
+          h->sh_wait_logged = true;
+          plogf("sh pid=%d: %s slot unresolved/foreign (0x%016llx) - "
+                "waiting for the AOT image init",
+                h->pid, sh_name[t], (unsigned long long)v);
+        }
+        return;
+      }
       if (rd_u64(h->pid, (uintptr_t)(h->map_ta + orig_off[t]), &orig) != 0 ||
           !(orig >= h->map_ta + TA_TEXT_LO && orig < h->map_ta + TA_TEXT_HI)) {
         if (!h->sh_wait_logged) {
           h->sh_wait_logged = true;
-          plogf("sh pid=%d: %s slot already redirected but the saved orig "
-                "is implausible - leaving the previous stub alone",
+          plogf("sh pid=%d: %s slot retired-redirected but the saved orig "
+                "is implausible - leaving it alone",
                 h->pid, sh_name[t]);
         }
         return;
       }
-      h->sh_orig[t] = orig;
-      if (v != stub_va) {
-        if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + slot_off[t]),
-                            &stub_va, 8) != 0)
+      if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + slot_off[t]),
+                          &orig, 8) != 0)
+        return;
+      {
+        uint64_t rb;
+        if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &rb) != 0 ||
+            rb != orig)
           return;
-        {
-          uint64_t rb;
-          if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &rb) != 0 ||
-              rb != stub_va)
-            return;
-        }
-        h->sh_armed[t] = true;
-        plogf("sh pid=%d: %s legacy slot re-pointed -> RX stub 0x%05llx "
-              "(orig 0x%012" PRIx64 ")",
-              h->pid, sh_name[t], (unsigned long long)stub_off[t], orig);
-        continue;
       }
-      h->sh_armed[t] = true;
-      plogf("sh pid=%d: %s slot already ours (adopt), orig 0x%012" PRIx64,
+      plogf("sh pid=%d: %s retired slot healed -> stock body 0x%012" PRIx64,
             h->pid, sh_name[t], orig);
-      continue;
     }
-    if (!(v >= h->map_ta + TA_TEXT_LO && v < h->map_ta + TA_TEXT_HI)) {
-      /* the AOT image init has not resolved the slot yet (0 / 0xFFFF..)
-       * - never redirect an unresolved slot, retry on the next tick */
+
+    /* the body must be resident and start with the expected prologue
+     * before any byte is written */
+    if (proc_read_dmap(h->pid, (uintptr_t)orig, body, sizeof(body)) != 0) {
       if (!h->sh_wait_logged) {
         h->sh_wait_logged = true;
-        plogf("sh pid=%d: %s slot unresolved (0x%016llx) - waiting for the "
-              "AOT image init",
-              h->pid, sh_name[t], (unsigned long long)v);
+        plogf("sh pid=%d: %s body @0x%012" PRIx64 " unreadable (not resident?)",
+              h->pid, sh_name[t], orig);
       }
       return;
     }
-    /* the slot holds a plausible body: verify it is readable and log
-     * its first bytes once (offline sanity of the funnel mapping) */
-    if (proc_read_dmap(h->pid, (uintptr_t)v, body, sizeof(body)) != 0)
-      return;
-    orig = v;
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + orig_off[t]), &orig,
-                        8) != 0)
-      return;
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &stub_va,
-                        8) != 0)
-      return;
-    {
-      uint64_t rb;
-      if (rd_u64(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &rb) != 0 ||
-          rb != stub_va) {
-        /* roll back: never leave the slot pointing at a half-installed
-         * hook */
-        proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + slot_off[t]), &orig,
-                        8);
+    if (body[0] == 0xE9) {
+      /* a stale entry detour from a previous payload run (fresh
+       * host struct, live host): E9 into the RETIRED RX-tail cave.
+       * HEAL it back to the stock prologue (recovered from the cave's
+       * displaced prefix) and fall through to arm the pad stub
+       * on the now-stock body. */
+      int32_t rel;
+      uint8_t cav[0x30];
+      size_t k;
+      memcpy(&rel, body + 1, 4);
+      if ((uint64_t)((int64_t)orig + 5 + (int64_t)rel) !=
+          h->map_ta + cave_off[t]) {
+        if (!h->sh_sig_logged) {
+          h->sh_sig_logged = true;
+          plogf("sh pid=%d: %s body entry holds a FOREIGN E9 - hook skipped",
+                h->pid, sh_name[t]);
+        }
         return;
       }
+      if (proc_read_dmap(h->pid, (uintptr_t)(h->map_ta + cave_off[t]), cav,
+                         sizeof(cav)) != 0)
+        return;
+      for (k = 5; k < 12; k++)
+        if (cav[k] == 0xFF && cav[k + 1] == 0x05)
+          break;
+      if (k >= 12 || memcmp(cav, k_pro, sizeof(k_pro)) != 0 ||
+          cav[k + 6] != 0xE9) {
+        if (!h->sh_sig_logged) {
+          h->sh_sig_logged = true;
+          plogf("sh pid=%d: %s detour cave unreadable/foreign - "
+                "hook skipped",
+                h->pid, sh_name[t]);
+        }
+        return;
+      }
+      /* restore the stock entry: the cave's displaced prologue prefix
+       * IS the original body's first 5 bytes */
+      if (proc_write_dmap(h->pid, (uintptr_t)orig, cav, 5) != 0)
+        return;
+      {
+        uint8_t rb[5];
+        if (proc_read_dmap(h->pid, (uintptr_t)orig, rb, 5) != 0 ||
+            memcmp(rb, cav, 5) != 0)
+          return;
+      }
+      plogf("sh pid=%d: %s legacy entry healed -> stock prologue",
+            h->pid, sh_name[t]);
+      /* re-read the now-stock body */
+      if (proc_read_dmap(h->pid, (uintptr_t)orig, body, sizeof(body)) != 0)
+        return;
     }
+    /* our own 2-byte entry patch (fresh host struct, live host) is
+     * recognized via the pad-stub signature below - the full prologue
+     * check only applies to a stock body */
+    bool entry_ours = body[0] == 0xEB && body[1] == 0xF2;
+    if (!entry_ours && memcmp(body, k_pro, sizeof(k_pro)) != 0) {
+      /* not the pinned-build prologue - module layout differs, hook
+       * skipped (same philosophy as the thunk signature check) */
+      if (!h->sh_sig_logged) {
+        h->sh_sig_logged = true;
+        plogf("sh pid=%d: %s body @0x%05llx prologue mismatch (%02x %02x "
+              "%02x %02x...) - entry detour not installed",
+              h->pid, sh_name[t], (unsigned long long)(orig - h->map_ta),
+              body[0], body[1], body[2], body[3]);
+      }
+      return;
+    }
+
+    /* the stub lives in the NOP fill directly in front of the
+     * body - the SAME hot page the funnel executes on.  The pad read
+     * is PTE-validated: a cold page here just means "retry next tick"
+     * (a cold page is also why nothing may mlock it). */
+    if (proc_read_dmap(h->pid, (uintptr_t)(orig - SH_STUB_LEN), pad,
+                       sizeof(pad)) != 0) {
+      if (!h->sh_wait_logged) {
+        h->sh_wait_logged = true;
+        plogf("sh pid=%d: %s pad @0x%012llx unreadable (not resident?)",
+              h->pid, sh_name[t],
+              (unsigned long long)(orig - SH_STUB_LEN));
+      }
+      return;
+    }
+    bool pad_ours = pad[0] == 0x55 && pad[1] == 0xFF && pad[2] == 0x05 &&
+                    pad[7] == 0xE9 && pad[8] == 0x01 && pad[9] == 0x00 &&
+                    pad[10] == 0x00 && pad[11] == 0x00;
+    if (pad_ours) {
+      /* our stub from an earlier arm of the SAME mapping (engine
+       * restart with a live host): the counter displacement must still
+       * target this mapping's block, and the prologue behind the
+       * 2-byte entry patch must still match the pinned build */
+      int32_t d;
+      memcpy(&d, pad + 3, 4);
+      if ((uint64_t)((int64_t)(orig - SH_STUB_LEN) + 7 + (int64_t)d) !=
+              h->map_ta + (t == 0 ? SH_CNT_UR : SH_CNT_TR) ||
+          memcmp(body + 2, k_pro + 2, sizeof(k_pro) - 2) != 0) {
+        if (!h->sh_sig_logged) {
+          h->sh_sig_logged = true;
+          plogf("sh pid=%d: %s stale pad stub (foreign disp/prologue) - "
+                "hook skipped",
+                h->pid, sh_name[t]);
+        }
+        return;
+      }
+    } else if (memcmp(pad, k_pad, sizeof(k_pad)) != 0) {
+      if (!h->sh_sig_logged) {
+        h->sh_sig_logged = true;
+        plogf("sh pid=%d: %s pad @0x%05llx is not the expected NOP fill "
+              "(%02x %02x %02x %02x...) - hook skipped",
+              h->pid, sh_name[t],
+              (unsigned long long)(orig - SH_STUB_LEN - h->map_ta), pad[0],
+              pad[1], pad[2], pad[3]);
+      }
+      return;
+    }
+
+    if (!pad_ours) {
+      if (!sh_build_detour(h, t, orig)) {
+        if (!h->sh_sig_logged) {
+          h->sh_sig_logged = true;
+          plogf("sh pid=%d: %s detour emit failed - hook skipped", h->pid,
+                sh_name[t]);
+        }
+        return;
+      }
+      /* stub first (inert while the entry is stock - nothing jumps
+       * there), verify, THEN the 2-byte entry patch */
+      if (proc_write_dmap(
+              h->pid, (uintptr_t)(orig - SH_STUB_LEN),
+              t == 0 ? h->sh_ur_img : h->sh_tr_img, SH_STUB_LEN) != 0)
+        return;
+      {
+        uint8_t rb[SH_STUB_LEN];
+        if (proc_read_dmap(h->pid, (uintptr_t)(orig - SH_STUB_LEN), rb,
+                           sizeof(rb)) != 0 ||
+            memcmp(rb, t == 0 ? h->sh_ur_img : h->sh_tr_img, sizeof(rb)) != 0)
+          return;
+      }
+    }
+    h->sh_stub_va[t] = orig - SH_STUB_LEN;
+    if (body[0] != 0xEB || body[1] != 0xF2) {
+      /* the 2-byte entry patch: EB F2 = jmp short body-12 (the stub).
+       * Torn-fetch safe: the only displaced instruction is the 1-byte
+       * push rbp, and a torn body[1] decodes benignly either way
+       * (48 8b ec = mov rbp,rsp; F2 8b ec = repne-prefixed mov rbp,rsp).
+       * Write + verify, roll back on mismatch (never leave a
+       * half-installed entry patch; the pad stub stays inert). */
+      static const uint8_t ej[2] = {0xEB, 0xF2};
+      if (proc_write_dmap(h->pid, (uintptr_t)orig, ej, sizeof(ej)) != 0)
+        return;
+      {
+        uint8_t rb[2];
+        if (proc_read_dmap(h->pid, (uintptr_t)orig, rb, sizeof(rb)) != 0 ||
+            memcmp(rb, ej, sizeof(rb)) != 0) {
+          proc_write_dmap(h->pid, (uintptr_t)orig, body, 2);
+          plogf("sh pid=%d: %s entry patch verify FAILED - rolled back "
+                "(stub left inert in the pad)",
+                h->pid, sh_name[t]);
+          return;
+        }
+      }
+      memcpy(h->sh_entry_jmp[t], ej, sizeof(ej));
+      plogf("sh pid=%d: %s entry stub armed @0x%012llx -> pad 0x%012llx "
+            "(slot untouched, body %02x %02x %02x %02x %02x %02x %02x)",
+            h->pid, sh_name[t], orig, h->sh_stub_va[t], body[0], body[1],
+            body[2], body[3], body[4], body[5], body[6]);
+    } else {
+      memcpy(h->sh_entry_jmp[t], body, 2); /* EB F2 already live */
+      plogf("sh pid=%d: %s entry stub adopted (pad verified)", h->pid,
+            sh_name[t]);
+    }
+    /* death #18 hardening: pin the pad/body page NOW.  The fresh dmap
+     * read below re-proves residency immediately before the mlock (the
+     * write+readback above already passed, so the page is hot); after
+     * the pin the page cannot be dropped, and the foreign op-17 reader
+     * that killed ShellUI can never fault on it again.  Best-effort:
+     * if the gate mlock fails the hook still runs (all engine paths are
+     * PTE-validated dmap ops; the failure is logged by the wire helper). */
+    {
+      uint8_t rb2[SH_STUB_LEN];
+      if (proc_read_dmap(h->pid, (uintptr_t)(orig - SH_STUB_LEN), rb2,
+                         sizeof(rb2)) == 0)
+        host_wire_locked(h, orig - SH_STUB_LEN, SH_STUB_LEN, "sh pad/body");
+    }
+    memcpy(h->sh_entry_stock[t], k_stock2, sizeof(k_stock2));
     h->sh_orig[t] = orig;
     h->sh_armed[t] = true;
-    plogf("sh pid=%d: %s slot 0x%05llx -> 0x%012" PRIx64
-          " (orig 0x%012" PRIx64 ", body %02x %02x %02x %02x %02x %02x %02x %02x"
-          " %02x %02x %02x %02x %02x %02x %02x %02x)",
-          h->pid, sh_name[t], (unsigned long long)slot_off[t], stub_va, orig,
-          body[0], body[1], body[2], body[3], body[4], body[5], body[6],
-          body[7], body[8], body[9], body[10], body[11], body[12], body[13],
-          body[14], body[15]);
+    h->sh_ok = true;
   }
 }
 
-/* mirror the effective fake image into the SH block (the stub copies it
- * over every record born after this tick) + stream the funnel counters */
+/* stream the funnel counters (the only thing the detour bodies write;
+ * the fake image/enable fields are retired with the wrapper - mf2
+ * fakes every fresh record at its producer, mf the merges, the cf
+ * ticker re-asserts the cached objects) */
 static void sh_push_locked(struct mono_host *h, const int32_t eff[CF_SLOTS]) {
+  uint64_t pair;
+  (void)eff;
+  if (!g_hooks_want)
+    return; /* kill-switch "hooks": pure observer */
   if (!h->sh_ok || !h->sh_armed[0])
     return;
-  /* eff[] is engine-slot order (0 lvl, 1 prog, 2 tier, 3 pt, 4 gd,
-   * 5 sv, 6 br); the stub rep-copies the block verbatim over the fresh
-   * record's [+0x18..+0x33], which is RECORD order: pt gd sv br lvl
-   * prog tier (fake_offsets.h layout).  Permute here so the stub needs
-   * no index logic at runtime. */
-  static const uint8_t kUrFieldOrder[CF_SLOTS] = {3, 4, 5, 6, 0, 1, 2};
-  int32_t img[CF_SLOTS];
-  for (int i = 0; i < CF_SLOTS; i++)
-    img[i] = eff[kUrFieldOrder[i]];
-  bool want = false;
-  for (int i = 0; i < CF_SLOTS; i++)
-    want = want || img[i] != 0;
-  /* flip order: 1->0 first (records born untouched immediately), 0->1
-   * only after the image write landed - a racing stub must never see
-   * enable=1 with a half-written image.  A torn image read (enable
-   * raised mid-write of the 28 bytes) costs one record with mixed
-   * old/new fakes - self-heals on the next creation. */
-  if (!want && h->sh_en_cur[0]) {
-    static const uint32_t zero32;
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_EN_UR), &zero32,
-                        4) == 0)
-      h->sh_en_cur[0] = false;
-  }
-  if (memcmp(h->sh_cur, img, sizeof(h->sh_cur)) != 0) {
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_FAKE_UR), img,
-                        sizeof(h->sh_cur)) == 0)
-      memcpy(h->sh_cur, img, sizeof(h->sh_cur));
-  }
-  if (want && !h->sh_en_cur[0]) {
-    const uint32_t on = 1;
-    if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_EN_UR), &on, 4) == 0)
-      h->sh_en_cur[0] = true;
-  }
-  /* TR stays inert until a per-title fake exists: SH_EN_TR and
-   * SH_KLS_TR are never raised by this engine version */
   /* counters: the funnel event stream - one 8-byte read covers both */
-  uint64_t pair;
   if (rd_u64(h->pid, (uintptr_t)(h->map_ta + SH_CNT_UR), &pair) == 0) {
     uint32_t c0 = (uint32_t)(pair & 0xFFFFFFFFu);
     uint32_t c1 = (uint32_t)(pair >> 32);
@@ -4048,24 +4126,26 @@ static void sh_push_locked(struct mono_host *h, const int32_t eff[CF_SLOTS]) {
   }
 }
 
-/* undo the slot redirects (the block goes inert; values may stay - the
- * stubs become unreachable) */
+/* undo the entry detours.  The slots were never touched by this
+ * generation (a healed slot is already stock); the 2-byte EB F2 is
+ * replaced with the saved stock bytes.  The pad stub stays in place -
+ * inert (nothing jumps to it once the entry is stock) and exactly what
+ * a re-arm would rebuild, so the adopt path picks it up for free.  A
+ * thread already inside the stub finishes it and lands on orig+1
+ * either way. */
 static void sh_restore(struct mono_host *h) {
-  static const uint64_t slot_off[2] = {TA_SLOT_UR, TA_SLOT_TR};
   static const char *sh_name[2] = {"UR", "TR"};
 
   if (!h->sh_ok)
     return;
   for (int t = 0; t < 2; t++) {
-    if (!h->sh_armed[t])
+    if (!h->sh_armed[t] || !h->sh_orig[t])
       continue;
-    uint64_t orig = h->sh_orig[t];
-    if (orig && proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + slot_off[t]),
-                                &orig, 8) == 0)
-      plogf("sh pid=%d: %s slot restored -> 0x%012" PRIx64, h->pid, sh_name[t],
-            orig);
-    else if (orig)
-      plogf("sh pid=%d: %s slot restore FAILED", h->pid, sh_name[t]);
+    if (proc_write_dmap(h->pid, (uintptr_t)h->sh_orig[t],
+                        h->sh_entry_stock[t], 2) == 0)
+      plogf("sh pid=%d: %s entry restored (stock bytes)", h->pid, sh_name[t]);
+    else
+      plogf("sh pid=%d: %s entry restore FAILED", h->pid, sh_name[t]);
     h->sh_armed[t] = false;
   }
   {
@@ -4074,9 +4154,9 @@ static void sh_restore(struct mono_host *h) {
     proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + SH_EN_TR), &zero32, 4);
   }
   h->sh_ok = false;
-  h->sh_en_cur[0] = false;
-  h->sh_en_cur[1] = false;
-  memset(h->sh_cur, 0, sizeof(h->sh_cur));
+  h->sh_block_zeroed = false;
+  h->sh_unread[0] = 0;
+  h->sh_unread[1] = 0;
 }
 
 static void restore_host_locked(struct mono_host *h) {
@@ -4085,11 +4165,11 @@ static void restore_host_locked(struct mono_host *h) {
   /* merge-fix: the Execute seam patch lives in the target's .text -
    * undo it even on the cachefake (blob-less) hosts */
   mf_restore(h);
-  /* 0.6: undo the slot redirects BEFORE any early return below - a
+  /* undo any legacy slot redirects BEFORE an early return below - a
    * half-disarmed hook must never outlive the restore path */
   sh_restore(h);
   if (!h->blob_va) {
-    /* v5-b cachefake host: the cache chain itself was never patched
+    /* cachefake host: the cache chain itself was never patched
      * (the merge-fix seam, if any, was undone above) - just forget
      * it (the ticker stops touching it once hooked is false) */
     h->hooked = false;
@@ -4104,7 +4184,7 @@ static void restore_host_locked(struct mono_host *h) {
     h->hooked = false;
     return;
   }
-  /* v4 scheme: nothing was patched in .text - just ask the worker thread
+  /* blob scheme: nothing was patched in .text - just ask the worker thread
    * to exit and forget the host.  The RWX mapping stays (documented).
    * Write goes through PT_IO (dmap writes are banned). */
   ctl_write_u32_pt(h, CTL_THR_CMD, THR_CMD_EXIT);
@@ -4116,14 +4196,129 @@ static void restore_host_locked(struct mono_host *h) {
 }
 
 /* ------------------------------------------------------------------ */
-/* v5-b: live ObjectCache / UserRecord editing                          */
+/* TEARDOWN DEHOOK (fix A).                                             */
+/* Evidence (5 captures, Дополнение (18)): when the                      */
+/* trophy UI closes, ShellUI unmaps the RNPS app's modules - the         */
+/* libSceNpTrophy[2].sprx handles vanish and the AOT TrophyAccessor     */
+/* image goes with them in the same teardown.  munmap wins over WIRE     */
+/* (mlock does not survive a mapping teardown) and a Thread Pool Worker  */
+/* still inside the GetOrCreate query path then fetches the first byte   */
+/* of exactly the code it was about to jump to - TA+0x75D00, the UR      */
+/* stub, in 4 of the 5 captures.  Until now the handle-gone branch only  */
+/* dropped the wire-cache entry: the slots/seams stayed armed and the    */
+/* engine kept re-pointing slot reads against a dying mapping.           */
+/*                                                                       */
+/* This unwind is GUARDED: nothing is written until we have proof the    */
+/* TA mapping is still ours (a seam still reads our own E9).  A module    */
+/* that has already been unmapped - or a VA another module has since      */
+/* reused - is left alone: a fresh load re-inits stock bytes anyway, so   */
+/* a stale address is never written blind.                                */
+/* The SH stubs can no longer serve as the aliveness signal here:        */
+/* they moved into the anon SH home, which OUTLIVES the TA module, so a  */
+/* readable home stub proves nothing about TA residency.  The            */
+/* entry detours are in-image again, but the mf/mf2 seams remain the     */
+/* aliveness signal - the entry bytes recover to stock on every reload   */
+/* and are re-armed by sh_try on the next opportunity either way.        */
+/*                                                                       */
+/* The host STAYS hooked afterwards (fix A, revised): scan windows are   */
+/* closed in steady state (g_scan_end=0 once the install succeeded), so  */
+/* a hooked=false host would only ever be re-armed by scan_pass - i.e.   */
+/* not until the next ShellUI restart or a manual /rescan.  The wd       */
+/* rehook loop is the durable driver instead: it runs every tick for     */
+/* hooked hosts, and its map_ta==0 branch polls for the module reload    */
+/* and re-resolves handle+base (the reload re-randomises the base, so    */
+/* the old one must never be reused).  istate stays INS_INSTALLED so     */
+/* that loop keeps servicing the host.                                   */
+static void teardown_dehook_locked(struct mono_host *h) {
+  if (!h->hooked)
+    return;
+  /* no wired page survives the munmap - drop the whole cache so a
+   * same-base reload re-wires honestly instead of trusting stale
+   * "already wired" entries */
+  wire_cache_reset_locked(h);
+  bool ta_alive = false;
+  bool rn_was_armed = h->rn_ok || h->rn2_ok || h->rn5_ok;
+  uint8_t cur[5];
+  if (h->map_ta && h->mf_ok && h->mf_seam &&
+      proc_read_dmap(h->pid, (uintptr_t)h->mf_seam, cur, sizeof(cur)) == 0 &&
+      memcmp(cur, h->mf_jmp, sizeof(cur)) == 0)
+    ta_alive = true;
+  if (!ta_alive && h->map_ta && h->mf2_ok && h->mf2_seam &&
+      proc_read_dmap(h->pid, (uintptr_t)h->mf2_seam, cur, sizeof(cur)) == 0 &&
+      memcmp(cur, h->mf2_jmp, sizeof(cur)) == 0)
+    ta_alive = true;
+  /* (the third check is retired: the entry
+   * detour bytes are watched by the wd and re-armed by sh_try, but the
+   * aliveness decision here stays on the mf/mf2 seams alone - a
+   * successful read anywhere must never force writes into a dead
+   * vmspace) */
+  if (ta_alive) {
+    /* seams first (threads already inside a cave finish it on stock
+     * bytes), then the entry detours.  rn_unarm is the standard RN
+     * disarm (reverse order rn5 -> rn2 -> catch seam, each restore
+     * verified) - no special-cased teardown path. */
+    mf_restore(h);
+    rn_unarm(h);
+    sh_restore(h);
+    plogf("teardown pid=%d: hooks released while the mapping was still ours "
+          "(seams + slots restored)",
+          h->pid);
+  } else {
+    /* mapping already gone or reused: no writes at all - just drop the
+     * armed state so no tick re-points a slot into limbo.  The
+     * last-written caches are zeroed too: the fresh mapping starts
+     * blank, and a surviving cache would make the installers believe
+     * the values are already in place (mf_set_fake/acc skip on
+     * "unchanged", the RN slot re-point skips on "same value"). */
+    h->mf_ok = false;
+    h->mf2_ok = false;
+    h->mf_unwired = false;
+    h->mf2_unwired = false;
+    h->rn_ok = false;
+    h->rn2_ok = false;
+    h->rn5_ok = false;
+    h->sh_ok = false;
+    h->sh_armed[0] = false;
+    h->sh_armed[1] = false;
+    h->sh_unread[0] = 0;
+    h->sh_unread[1] = 0;
+    memset(h->mf_cur, 0, sizeof(h->mf_cur));
+    h->mf_acc_cur = 0;
+    h->mf_acc_ptr = 0;
+    h->mf_any = false;
+    h->rn_slot_cur = 0;
+    plogf("teardown pid=%d: mapping already gone - armed state dropped "
+          "without writes",
+          h->pid);
+  }
+  /* (fix A, revised): STAY hooked - the wd rehook loop is the
+   * re-arm driver (see the header comment); flag the re-acquire wait. */
+  h->ta_rearm = true;
+  h->ta_rearm_wait = 0;
+  /* the TA image and the RN module re-randomise their base on EVERY load
+   * (live proof: pid 59 armed at 0x8375d8000, the reloaded pid 111 at
+   * 0x80b944000, same boot, same engine session) - forget them here so
+   * the reopen re-resolves the mapping instead of writing seams into a
+   * range another module may now own */
+  h->rn_base = 0;
+  h->h_ta = 0;
+  h->map_ta = 0;
+  if (rn_was_armed)
+    plogf("teardown pid=%d: the RN hijack went with the mapping - re-run "
+          "/rnarm after the trophy UI reopens",
+          h->pid);
+  snprintf(h->note, sizeof(h->note), "teardown: hooks released on lib unload");
+}
+
+/* ------------------------------------------------------------------ */
+/* live ObjectCache / UserRecord editing                                */
 /*                                                                      */
 /* NO injection at all: the ticker thread (in THIS payload) walks the    */
 /* mono ObjectCache of the TrophyAccessor host from outside via dmap     */
 /* reads/writes and rewrites int32 fields of the cached UserRecord       */
 /* objects, so every downstream reader sees a consistent fake.           */
 /* Level/progress/tier are recomputed from the trophy counts with the    */
-/* official 2020-10 curve (15/30/90/300 pts; verified 20640 -> 212/66%). */
+/* official curve (15/30/90/300 pts; verified 20640 -> 212/66%).         */
 /* Off-slot semantics: turning a slot off stops ENFORCING it; the value   */
 /* written earlier stays until the record is re-fetched from PSN (cache  */
 /* expiry rebuilds the object with real data) or the slot goes on again. */
@@ -4131,7 +4326,7 @@ static void restore_host_locked(struct mono_host *h) {
 struct cf_state {
   bool on[CF_SLOTS];     /* slot fake active                            */
   int32_t val[CF_SLOTS]; /* fake value                                  */
-  /* v0.4.9 transient revert intent - never persisted (config_save
+  /* transient revert intent - never persisted (config_save
    * serializes only auto/acc/on/val).  revert[i] is armed when slot i
    * goes on->off; the next full walk writes the preserved real value
    * (the persisted g_real store, real.json) back into every live
@@ -4140,7 +4335,7 @@ struct cf_state {
    * cf_apply_all, which then clears the intent.  Without this "real"
    * only stopped ENFORCING: the fake stayed in the object and every
    * later snapshot read it back as "real" (the "real profile shows
-   * fake values" bug of 2026-11-15). */
+   * fake values" bug).               */
   bool revert[CF_SLOTS];
   bool rev_done[CF_SLOTS];
   uint64_t klass_ur;     /* learned UserRecord klass (0 = not yet)      */
@@ -4171,7 +4366,7 @@ static const uint64_t kCfOff[CF_SLOTS] = {
     UR_NUMUNLOCKED_PT, UR_NUMUNLOCKED_GD, UR_NUMUNLOCKED_SV,
     UR_NUMUNLOCKED_BR};
 
-/* points to go FROM level L to L+1 (2020-10-07 blog table; past 999 the
+/* points to go FROM level L to L+1 (PSN blog table; past 999 the
  * cost keeps growing by 45/level - psnprofiles "steadily increases") */
 static uint64_t cf_width_of(uint32_t lvl) {
   if (lvl < 100)
@@ -4197,7 +4392,7 @@ static uint64_t cf_width_of(uint32_t lvl) {
   return 3600 + (uint64_t)(lvl - 999) * 45;
 }
 
-/* tier by level - 2022 "Level tiers" (fandom "Current system"; the ten
+/* tier by level - the "Level tiers" table (fandom "Current system"; the ten
  * icons in assets/tier-*.png are bound to these exact ranges):
  *   1-99 B1, 100-199 B2, 200-299 B3, 300-399 S1, 400-499 S2, 500-599 S3,
  *   600-699 G1, 700-799 G2, 800-998 G3, 999 platinum (exactly 999).
@@ -4269,7 +4464,7 @@ static void cf_calc_counts(int64_t pt, int64_t gd, int64_t sv, int64_t br,
 /* config_save runs on every HTTP command thread (/set /real /calc /auto
  * /restore) - serialize the tmp+rename pair, otherwise a concurrent save
  * renames the shared tmp file out from under another caller and its rename
- * fails with ENOENT (observed 2026-11-15 during rapid /set bursts). */
+ * fails with ENOENT (observed during rapid /set bursts).            */
 static pthread_mutex_t g_config_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 static void config_save(void) {
@@ -4288,9 +4483,11 @@ static void config_save(void) {
     pthread_mutex_unlock(&g_config_mtx);
     return;
   }
-  fprintf(f, "{\"auto\":%s,\"acc\":%s,\"isa\":%s,\"slots\":[",
+  fprintf(f, "{\"auto\":%s,\"acc\":%s,\"isa\":%s,\"hooks\":%s,"
+             "\"wire\":%s,\"sh\":%s,\"slots\":[",
           st.auto_calc ? "true" : "false", acc ? "true" : "false",
-          g_isa_want ? "true" : "false");
+          g_isa_want ? "true" : "false", g_hooks_want ? "true" : "false",
+          g_wire_want ? "true" : "false", g_sh_want ? "true" : "false");
   for (int i = 0; i < CF_SLOTS; i++)
     fprintf(f, "%s{\"i\":%d,\"on\":%s,\"val\":%d}", i ? "," : "", i,
             st.on[i] ? "true" : "false", st.val[i]);
@@ -4305,7 +4502,7 @@ static void config_save(void) {
  * a boolean "acc", a boolean "isa" (re-apply the IsServerAvailable stub
  * after the init marker; default off - the stub is kstuff's job) and a
  * slots array of {"i":N,"on":B,"val":N} objects.  Unknown fields are
- * ignored (e.g. the 0.5.1 "grace" seconds key, or the 1.0.4-retired
+ * ignored (e.g. the old "grace" seconds key, or the retired
  * "earlyfake" flag - a leftover "earlyfake":true in an old config.json
  * stays harmless and disappears on the next config_save); a missing file
  * leaves the defaults (everything off, isa off).  Called once at engine
@@ -4332,6 +4529,18 @@ static void config_load(void) {
   p = strstr(buf, "\"isa\"");
   if (p && (p = strchr(p + 5, ':')))
     g_isa_want = (strncmp(p + 1, "true", 4) == 0);
+  /* kill-switches: absent keys keep the defaults (both on)       */
+  p = strstr(buf, "\"hooks\"");
+  if (p && (p = strchr(p + 7, ':')))
+    g_hooks_want = (strncmp(p + 1, "true", 4) == 0);
+  p = strstr(buf, "\"wire\"");
+  if (p && (p = strchr(p + 6, ':')))
+    g_wire_want = (strncmp(p + 1, "true", 4) == 0);
+  /* SH pad/body detour - absent key keeps the default (PARKED;
+   * see the g_sh_want comment) */
+  p = strstr(buf, "\"sh\"");
+  if (p && (p = strchr(p + 4, ':')))
+    g_sh_want = (strncmp(p + 1, "true", 4) == 0);
 
   int n_on = 0;
   p = strstr(buf, "\"slots\"");
@@ -4365,7 +4574,7 @@ static void config_load(void) {
 
   /* same clamps as cmd_set(): a hand-edited or corrupted config.json
    * must not feed insane values straight into UserRecord fields
-   * (audit 2026-11-14).  1.0.4: a level/tier slot enabled with a
+   * (audit).  A level/tier slot enabled with a
    * non-positive value is the same class of corruption (the web Apply
    * once turned an empty level field into on=true,val=0) - PSN levels
    * start at 1 and tier is 1..10, and 0 is the "field not filled"
@@ -4393,7 +4602,7 @@ static void config_load(void) {
 
   pthread_mutex_lock(&g_cf_mtx);
   g_acc_want = acc;
-  /* v0.7 fix: the parsed auto flag was logged but never stored - the
+  /* fix: the parsed auto flag was logged but never stored - the
    * auto-recalc setting was silently lost on every engine restart */
   g_cf.auto_calc = auto_calc;
   for (int i = 0; i < CF_SLOTS; i++) {
@@ -4401,13 +4610,14 @@ static void config_load(void) {
     g_cf.val[i] = val[i];
   }
   pthread_mutex_unlock(&g_cf_mtx);
-  plog("config: loaded %s (auto=%d acc=%d, %d slots on, "
-       "isa=%d)",
-       CONFIG_PATH, auto_calc, acc, n_on, (int)g_isa_want);
+  plog("config: loaded %s (auto=%d acc=%d, %d slots on, isa=%d "
+       "hooks=%d wire=%d sh=%d)",
+       CONFIG_PATH, auto_calc, acc, n_on, (int)g_isa_want,
+       (int)g_hooks_want, (int)g_wire_want, (int)g_sh_want);
 }
 
 /* ------------------------------------------------------------------ */
-/* v0.7 persisted REAL profile (LOG_DIR/real.json).                     */
+/* persisted REAL profile (LOG_DIR/real.json).                          */
 /* The live trophy cache carries our own fakes after an engine restart  */
 /* (fields persist until the cache re-fetches from PSN), so learning    */
 /* "real" values from the cache is unreliable.  Instead every walk      */
@@ -4449,7 +4659,7 @@ static void real_save_locked(void) {
 static void real_learn(int i, int32_t v) {
   /* PSN levels start at 1 and tier is a pure function of level, so a
    * non-positive level/tier is the producer's "field not filled"
-   * marker, never a real value (2026-11-17: a birth capture wiped
+   * marker, never a real value (a birth capture once wiped
    * real.json lvl/prog/tier to 0 through this path) */
   if ((i == CF_SLOT_LEVEL || i == CF_SLOT_TIER) && v <= 0)
     return;
@@ -4606,7 +4816,7 @@ static bool cf_probe_unchanged(struct mono_host *h) {
   return lvl == h->cf_probe_lvl;
 }
 
-/* 0.5.2 init-marker probe: the state of this host's ObjectCache ring.
+/* init-marker probe: the state of this host's ObjectCache ring.
  *   CF_CACHE_POPULATED - at least one real record in the ring (the
  *                        trophy app loaded records; "sentinel.Next !=
  *                        sentinel").
@@ -4619,7 +4829,7 @@ static bool cf_probe_unchanged(struct mono_host *h) {
  * writes, safe on a dead host.  The first successful resolve also logs
  * the chain diagnostic (cf_chain_ok).  The cache starts empty on boot
  * and is only filled by the trophy app itself (the hub never fills it -
- * verified 2026-11-16). */
+ * verified live).       */
 #define CF_CACHE_POPULATED 0
 #define CF_CACHE_EMPTY     1
 #define CF_CACHE_UNKNOWN   2
@@ -4641,7 +4851,7 @@ static int cf_cache_state(struct mono_host *h) {
  * a FRESH live-key pointer sits in MERGE_ACC_PTR_OFF (written this
  * tick), so the cave can trust flag != 0. */
 static void mf_set_acc(struct mono_host *h, int32_t v) {
-  if (!h->mf_ok || h->mf_acc_cur == v)
+  if (!h->mf_ok || !h->map_ta || h->mf_acc_cur == v)
     return;
   if (proc_write_dmap(h->pid,
                       h->map_ta + MERGE_BLOCK_OFF + MF_BLK_ACC, &v,
@@ -4659,7 +4869,7 @@ static void mf_set_acc(struct mono_host *h, int32_t v) {
  * churns and a stale pointer would dangle; on any failure the caller
  * lowers the flag (cave inert) until a fresh pointer is written. */
 static bool mf_acc_refresh(struct mono_host *h) {
-  if (!h->mf_ok)
+  if (!h->mf_ok || !h->map_ta)
     return false;
   if (cf_chain_resolve(h, false) != 0)
     return false; /* chain not built yet - retry on the next tick */
@@ -4733,7 +4943,7 @@ static bool cf_learn_userrecord(struct mono_host *h, uint64_t obj,
  * must still hold the value we just saw - a freed/reused page fails
  * here), dmap write, readback verify.  0 = written, 1 = skipped (object
  * moved), -1 = io error.
- * KNOWN LIMIT (audit 2026-11-14): canary-check and write are not atomic
+ * KNOWN LIMIT (audit): canary-check and write are not atomic
  * against the host GC - an object freed and reused between the two calls
  * could still take the write.  The canary keeps the window tiny (same
  * value must be re-observed) and the readback catches bad writes, so
@@ -4754,12 +4964,12 @@ static int cf_write_i32_checked(pid_t pid, uint64_t addr, int32_t oldv,
   return 0;
 }
 
-/* v0.4.9: klass-guarded slot write.  cf_write_i32_checked only canaries
+/* klass-guarded slot write.  cf_write_i32_checked only canaries
  * the FIELD value - a UserRecord freed and reused by the GC between the
  * walk's snapshot and the write would still take it (the write then
  * lands inside whatever object lives there now; a corrupted length or
  * pointer field detonates later as the delayed ShellUI SIGSEGV seen
- * ~15 s after APPLY on 2026-11-15).  Re-reading the object header
+ * ~15 s after APPLY).  Re-reading the object header
  * immediately before the write shrinks the race to two adjacent dmap
  * ops: a reused address virtually never keeps the same first qword, and
  * a klass match means the target really is a UserRecord again.  All
@@ -4901,7 +5111,7 @@ static void rn_update_fake(struct mono_host *h, const struct cf_state *st) {
 
 /* one pass over one host's cache ring.  Caller holds g_hosts_mtx. */
 static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
-  /* v0.7: one consistent snapshot of the persisted real store for this
+  /* one consistent snapshot of the persisted real store for this
    * pass - revert gates, restore writes and satisfaction checks all
    * read the same values (the store only changes via real_learn, which
    * is skipped for revert slots during this same pass). */
@@ -4911,9 +5121,9 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
   memcpy(rreal, g_real, sizeof(rreal));
   memcpy(rok, g_real_ok, sizeof(rok));
   pthread_mutex_unlock(&g_real_mtx);
-  /* v0.4.9: a revert with no preserved real value cannot be written -
-   * drop it (the pre-0.4.9 "stop enforcing" semantics then apply: the
-   * fake stays until the record is re-fetched from PSN).  v0.7: the
+  /* a revert with no preserved real value cannot be written -
+   * drop it (the old "stop enforcing" semantics then apply: the
+   * fake stays until the record is re-fetched from PSN).  The
    * source is the PERSISTED real store (real.json) - values captured
    * at substitution time survive engine restarts, so a revert after a
    * restart still restores the true profile.  Done first so an
@@ -4963,7 +5173,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
         int32_t lv[CF_SLOTS];
         for (int i = 0; i < CF_SLOTS; i++)
           memcpy(&lv[i], scr + i * 4, 4);
-        /* R27 lesson (2026-11-17): the single-tier producer fills ONLY
+        /* R27 lesson: the single-tier producer fills ONLY
          * the four counters on a fresh birth - lvl/prog/tier are
          * legitimately 0 there.  Learning those zeros as "real" wiped
          * the persisted store (real.json lvl/prog/tier -> 0).  The
@@ -4972,7 +5182,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
         for (int i = 0; i < CF_SLOTS; i++) {
           if (i >= 4 && lv[4] <= 0)
             continue; /* lvl/prog/tier unfilled at birth - not real */
-          /* v0.4.9 lesson: a value that matches the configured fake is
+          /* lesson: a value that matches the configured fake is
            * never trusted as real - the stub captures on every flag==0
            * GetOrCreate, and an existing record's body already carries
            * our fake from the previous birth. */
@@ -4990,7 +5200,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
   }
 
   int entries = 0, patched = 0;
-  int ur_seen = 0; /* klass-matched UserRecords seen this walk (v0.4.9) */
+  int ur_seen = 0; /* klass-matched UserRecords seen this walk          */
   /* start at the VALUE of sentinel.Next (first real entry, or the
    * sentinel itself for an empty cache) */
   uint64_t e;
@@ -5025,7 +5235,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
     uint64_t k;
     memcpy(&k, o, 8);
 
-    /* v5-b2 x2-fix: the trophy UI SUMS both cached UserRecords (the real
+    /* x2-fix: the trophy UI SUMS both cached UserRecords (the real
      * T2 one and the empty T1 stub) - faking both doubled every counter
      * (live proof: fake 20/150/430/980 showed as 40/300/860/1960).  The
      * T1 stub is zeroed instead so the sum equals the fake exactly.
@@ -5045,9 +5255,28 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
           }
         }
       }
-      if (t1p > 0)
+      if (t1p > 0) {
+        /* (fix C) post-verify: the zero burst is three to seven
+         * separate dmap writes - a GC free+reuse in between would leave
+         * zeros inside a live object of another class (the guarded write
+         * re-checks the klass per field, but the object can still be
+         * reused between two of those checks).  Re-read the header: if
+         * the klass no longer matches, the object is NOT ours any more -
+         * log it and never write into it again (no blind repair write on
+         * top of a foreign object). */
+        uint8_t post[8];
+        if (proc_read_dmap(h->pid, (uintptr_t)obj, post, sizeof(post)) == 0) {
+          uint64_t k2;
+          memcpy(&k2, post, 8);
+          if (k2 != st->klass_ur)
+            plogf("cf pid=%d: T1 stub 0x%012" PRIx64
+                  " vanished mid-zero (klass now 0x%012" PRIx64 ") - stopped "
+                  "touching it",
+                  h->pid, obj, k2);
+        }
         plogf("cf pid=%d: T1 stub 0x%012" PRIx64 " zeroed (%d field(s))",
               h->pid, obj, t1p);
+      }
       continue;
     }
 
@@ -5070,7 +5299,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
      * RN marshal passes real counts through and freezes at the last
      * seen values while the cache churns (live heap pointers go stale
      * within seconds here - GC frees and reuses the records).
-     * SANITY GATE (runtime lesson 2026-11-12): a klass-matched T2/UR
+     * SANITY GATE (runtime lesson): a klass-matched T2/UR
      * object can transiently hold garbage in its body (dying nursery
      * object keeps its stale header until the next allocation overwrites
      * it) - such a snapshot once fed sv=0x8CCDB9D0/br=8 into the fake and
@@ -5085,14 +5314,14 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
                   cur[CF_SLOT_SV] >= 0 && cur[CF_SLOT_SV] <= 100000 &&
                   cur[CF_SLOT_BR] >= 0 && cur[CF_SLOT_BR] <= 200000;
       if (sane) {
-        /* v0.4.9: per-slot snapshot.  The old all-fields memcpy took the
+        /* per-slot snapshot.  The old all-fields memcpy took the
          * fake too: once a slot was enforced its field holds the FAKE
          * value, so the real-profile panel AND the off-slot fallback of
          * rn_update_fake was poisoned forever.  A field is only real
          * here when it is NOT currently enforced, was not enforced at
          * the last walk (the fake write for a fresh enforcement happens
          * AFTER this snapshot in the same pass) and has no restore
-         * pending.  v0.7: learned values go into the PERSISTED global
+         * pending.  Learned values go into the PERSISTED global
          * store (real.json) via real_learn - the live cache carries our
          * own fakes after a restart, so the store must survive it. */
         for (int i = 0; i < CF_SLOTS; i++) {
@@ -5100,7 +5329,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
             continue; /* field carries our fake from an earlier walk */
           if (st->revert[i])
             continue; /* about to be restored - do not re-learn the fake */
-          /* v0.7 fix ("real panel shows fake data"): on the FIRST walk
+          /* fix ("real panel shows fake data"): on the FIRST walk
            * after an engine restart cf_applied_on[] is still empty, so
            * a record that still carries the fake written by the previous
            * session (fields persist until the cache re-fetches from PSN)
@@ -5145,7 +5374,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
     }
     /* tier is a pure function of the EFFECTIVE level (fake override
      * included): 0 disable, 1-3 bronze, 4-6 silver, 7-9 gold,
-     * 10 platinum = exactly 999 (2022 10-tier system, user-confirmed
+     * 10 platinum = exactly 999 (the 10-tier system, user-confirmed
      * 1-based field).  An explicit slot-2 value still wins; without
      * auto or a level fake the real tier is left alone. */
     if (!st->on[CF_SLOT_TIER] &&
@@ -5155,9 +5384,9 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
       touch[CF_SLOT_TIER] = true;
       want[CF_SLOT_TIER] = cf_tier_of((uint32_t)lvl_eff);
     }
-    /* v0.4.9: pending reverts write the preserved real value back into
+    /* pending reverts write the preserved real value back into
      * the live record; injected AFTER auto_calc/tier derivation on
-     * purpose so the restore wins for this pass.  v0.7: gated per-slot
+     * purpose so the restore wins for this pass.  Gated per-slot
      * on the persisted store - only actually learned values are
      * restored. */
     for (int i = 0; i < CF_SLOTS; i++) {
@@ -5197,7 +5426,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
     }
   }
 
-  /* v0.4.9: a pending revert with NO klass-matched UserRecord in the
+  /* a pending revert with NO klass-matched UserRecord in the
    * cache at all is moot - the objects were freed and the next fetch
    * rebuilds real ones; do not keep the ticker walking for it */
   if (ur_seen == 0) {
@@ -5241,7 +5470,7 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
   h->cf_patched = patched;
 }
 
-/* first-call fake (2026-11-19): the init marker = "ObjectCache
+/* first-call fake: the init marker = "ObjectCache
  * populated" fires ON the first query, so arming mf/mf2 at the marker
  * put the merge cave into the path only AFTER the first response - the
  * UI's first render always showed real data ("fake applies every other
@@ -5253,19 +5482,34 @@ static void cf_apply_host_locked(struct mono_host *h, struct cf_state *st) {
  * and records born after the slot redirect carry it from birth.
  * Idempotent: mf_install/mf2_install/sh_push_locked/mf_set_fake all
  * self-gate; retries are capped so a permanently mismatching seam
- * (foreign fw layout) cannot log 10 lines/s for the whole hold. */
+ * (foreign fw layout) cannot log 10 lines/s for the whole hold.  The
+ * cap no longer burns on unreadable seams (demand paging - the
+ * The pid 123/126 regression: zero mf log lines because the
+ * cap was gone before TA was resident). */
 static void early_arm_locked(struct mono_host *h) {
+  if (!g_hooks_want)
+    return; /* kill-switch "hooks": pure observer - no early arming */
   if (!h->pid || h->dead || !h->map_ta || !host_sane(h))
     return;
   if ((!h->mf_ok || !h->mf2_ok) && h->early_tries >= 30)
     return;
   if (!h->mf_ok || !h->mf2_ok)
     h->early_tries++;
-  if (!h->mf_ok)
+  if (!h->mf_ok) {
+    h->early_unread = false;
     mf_install(h);
+    /* a seam read that fails on demand paging is NOT a real attempt:
+     * refund the try so the cap cannot burn down while the module is
+     * still loading */
+    if (h->early_unread && h->early_tries)
+      h->early_tries--;
+  }
   if (!h->mf_ok)
     return; /* the merge cave IS the first-response path */
+  h->early_unread = false;
   mf2_install(h);
+  if (h->early_unread && h->early_tries)
+    h->early_tries--;
   pthread_mutex_lock(&g_cf_mtx);
   struct cf_state st = g_cf;
   pthread_mutex_unlock(&g_cf_mtx);
@@ -5280,6 +5524,11 @@ static void early_arm_locked(struct mono_host *h) {
  * PTE probe of the cave pages + RWX re-assert, byte-compare of the
  * static caves/stubs against reference copies */
 static void wd_caves_locked(struct mono_host *h);
+
+/* ISA guard (definition next to isa_patch_host_locked): wire the
+ * trophy-ISA fn pages before kstuff's fault-in read can hit them
+ * non-resident; independent of the isa flag (kstuff is the emitter). */
+static void isa_guard_locked(struct mono_host *h);
 
 /* one full tick: snapshot the state, apply to every hooked host */
 static void cf_apply_all(void) {
@@ -5297,7 +5546,12 @@ static void cf_apply_all(void) {
   pthread_mutex_lock(&g_hosts_mtx);
   for (size_t k = 0; k < g_nhosts; k++) {
     struct mono_host *h = &g_hosts[k];
-    if (!h->pid || h->dead || !h->hooked || !host_sane(h))
+    if (!h->pid || h->dead)
+      continue;
+    /* (the ISA guard moved to the JWFAST tick - it must also run
+     * in fwd mode and while the primary-init hold is active, which this
+     * loop never reaches) */
+    if (!h->hooked || !host_sane(h))
       continue;
     wd_caves_locked(h);
   }
@@ -5305,7 +5559,7 @@ static void cf_apply_all(void) {
 
   /* walk the ring while the UserRecord klass is unknown (discovery) or
    * while enforcing; once learned and idle there is nothing to do.
-   * v0.4.9: pending reverts count as active too - the restore write
+   * pending reverts count as active too - the restore write
    * needs walks even after the last slot went off. */
   bool active = st.auto_calc || acc_want || g_rn_want;
   for (int i = 0; i < CF_SLOTS; i++)
@@ -5317,13 +5571,16 @@ static void cf_apply_all(void) {
 
   bool mf_live = false;
   pthread_mutex_lock(&g_hosts_mtx); /* kernel memops are not thread-safe */
-  /* NOTE (audit 2026-11-14): st.last_* is refreshed by EVERY host's walk,
+  /* NOTE (audit): st.last_* is refreshed by EVERY host's walk,
    * so with more than one host the eff[] below mixes hosts.  Harmless
    * today (ShellUI is the only host); revisit if a second mono host
    * ever becomes a real target. */
   for (size_t k = 0; k < g_nhosts; k++) {
     struct mono_host *h = &g_hosts[k];
-    if (!h->hooked || h->dead || !host_sane(h))
+    /* !h->map_ta - a post-teardown host stays hooked while the wd
+     * loop waits for the module reload; the push work below all targets
+     * map_ta and would just probe VA ~0 until the base is re-acquired */
+    if (!h->hooked || h->dead || !host_sane(h) || !h->map_ta)
       continue;
     cf_apply_host_locked(h, &st);
     /* merge-fix enforcement: push the effective fake into the block the
@@ -5338,7 +5595,7 @@ static void cf_apply_all(void) {
         if (!st.on[i])
           eff[i] = last[i];
     }
-    /* 0.6 slot-hook: arm the redirects (idempotent no-op when live),
+    /* RETIRED slot-hook: arm the redirects (idempotent no-op when live),
      * then mirror the effective image into the SH block - records born
      * from now on carry the fake fields from the stub itself, before
      * the caller or the cache ever see them */
@@ -5369,7 +5626,7 @@ static void cf_apply_all(void) {
   g_cf.last_lvl = st.last_lvl;
   g_cf.last_prog = st.last_prog;
   g_cf.last_tier = st.last_tier;
-  /* v0.4.9: satisfied reverts drop their intent (the restore write
+  /* satisfied reverts drop their intent (the restore write
    * landed, the field already held the real value, or the records are
    * gone from the cache) */
   for (int i = 0; i < CF_SLOTS; i++)
@@ -5384,7 +5641,7 @@ static void cf_apply_all(void) {
  * the ticker keeps its heartbeat fresh every ~20 s */
 static void engine_pidfile_touch(void);
 
-/* v0.7.1: the cf ticker runs the install itself on the marker tick
+/* the cf ticker runs the install itself on the marker tick
  * (forward decl - the body lives below, before ti_fake_engine_thread) */
 static void try_installs_locked(void);
 
@@ -5425,11 +5682,11 @@ static void *cf_thread(void *arg) {
       }
       cf_apply_all();
     } else {
-      /* 0.7 hold: probe for the primary-init marker instead of writing
+      /* hold: probe for the primary-init marker instead of writing
        * anything - a read-only event (~7 dmap reads per host per tick),
        * scanning keeps running:
        *   arm - ObjectCache seen POPULATED: the trophy app completed
-       *         its first clean record load (the 8s dwell of 0.5.2 is
+       *         its first clean record load (the old 8s dwell is
        *         removed - arming on the first populated probe is the
        *         same regime as the proven manual /rescan flow), OR the
        *         cache is later seen PROPERLY empty (real clear on
@@ -5439,7 +5696,7 @@ static void *cf_thread(void *arg) {
         struct mono_host *h = &g_hosts[i];
         if (!h->pid)
           continue;
-        /* 0.6: keep the SH stubs ready even while held - writing them
+        /* keep the SH stubs ready even while held - writing them
          * touches only the TA padding; the first-call fake (see
          * early_arm_locked) additionally arms mf/mf2 and raises the
          * enables during the hold so the FIRST query is already fake */
@@ -5453,7 +5710,7 @@ static void *cf_thread(void *arg) {
           wd_caves_locked(h);
         int cst = cf_cache_state(h);
         if (cst == CF_CACHE_POPULATED) {
-          /* 0.7: the 8s dwell is removed - arm on the first populated
+          /* the 8s dwell is removed - arm on the first populated
            * probe (by the time the cache reads populated the load is
            * post-init, the same regime as the proven /rescan flow) */
           if (!h->cf_init_latched) {
@@ -5472,10 +5729,10 @@ static void *cf_thread(void *arg) {
         /* CF_CACHE_UNKNOWN: transient (GC move, cctor pending) - keep
          * the latch, retry on the next tick */
       }
-      /* v0.7.1: the marker was raised by THIS tick - run the install
+      /* the marker was raised by THIS tick - run the install
        * right here under the same lock instead of waiting up to
        * SCAN_POLL_SEC for the main loop's next pass (observed
-       * 2026-11-17: marker at +11 s, install at +21 s - for 10 s the
+       * live: marker at +11 s, install at +21 s - for 10 s the
        * ticker's cf_apply_all skipped everything on the !hooked gate).
        * Idempotent: istate/attempts/host_sane gates. */
       if (g_init_seen)
@@ -5491,7 +5748,7 @@ static void *cf_thread(void *arg) {
   return NULL;
 }
 
-/* v5-b install: NO ptrace, NO mmap, NO code in the host.  Arms the host
+/* install: NO ptrace, NO mmap, NO code in the host.  Arms the host
  * right away and lets the payload-side ticker pick the ObjectCache chain
  * up whenever it appears (the cctor runs lazily on first trophy UI use).
  * The first attempt logs a full chain diagnostic (values of every step). */
@@ -5500,20 +5757,20 @@ static bool ne_install(struct mono_host *h); /* RNPS decrypt seam (below) */
 static void install_cachefake(struct mono_host *h) {
   bool verbose = !h->cf_diag_done;
   h->cf_diag_done = true;
-  plog("install pid=%d: v5-b cachefake (RX-tail exec caves, no injection)",
+  plog("install pid=%d: cachefake (in-image exec caves, no injection)",
        h->pid);
   int rc = cf_chain_resolve(h, verbose);
   /* merge-fix: redirect Execute's last T2 store through the field-copy
-   * cave (.text seam + slack cave, dmap writes) - independent of the
-   * cache chain, safe to arm right here */
+   * cave (.text seam + RX-tail cave, dmap writes) - independent of
+   * the cache chain, safe to arm right here */
   mf_install(h);
   /* cave #2 (R27): the single-tier producer builds the fresh record the
    * trophy app/profile actually see - patch it in the same pass */
   mf2_install(h);
-  /* 0.6 slot-hook: write the SH stubs into the TA padding and redirect
-   * the GetOrCreate funnel slots once they hold plausible bodies.  The
-   * stubs are transparent here (enable=0) - same regime as the mf
-   * caves: code present, values inert. */
+  /* SH pad/body entry detour (PARKED by default -
+   * see sh_try_locked): the .bss slots stay stock
+   * forever; the hook is a 2-byte EB F2 at each body entry into the
+   * alignment pad in front of it - counter-only, inert by design */
   sh_try_locked(h);
   /* decrypt seam: arm the RNPS-decrypt cave so HBC patches apply BEFORE
    * the Hermes engine ever sees the bundle (level/tier/progress gates) */
@@ -5521,7 +5778,7 @@ static void install_cachefake(struct mono_host *h) {
   h->hooked = true;
   h->istate = INS_INSTALLED;
   if (rc == 0) {
-    snprintf(h->note, sizeof(h->note), "cachefake armed (v5-b)");
+    snprintf(h->note, sizeof(h->note), "cachefake armed");
     plog("  DONE: cachefake armed (ticker edits UserRecord objects)");
   } else {
     snprintf(h->note, sizeof(h->note), "cachefake armed (chain pending)");
@@ -5532,7 +5789,7 @@ static void install_cachefake(struct mono_host *h) {
 /* ------------------------------------------------------------------ */
 /* Stage 3: control commands                                            */
 
-/* v5-b: fake slots 0..6 (0 lvl 1 prog 2 tier 3 pt 4 gd 5 sv 6 br);
+/* fake slots 0..6 (0 lvl 1 prog 2 tier 3 pt 4 gd 5 sv 6 br);
  * v<0 turns the slot off.  Clamps keep written fields inside values the
  * UI tolerates.  Immediate apply - the 1 Hz ticker keeps enforcing. */
 static void cmd_set(long slot, long val) {
@@ -5580,7 +5837,7 @@ static void cmd_set(long slot, long val) {
     break;
   }
   pthread_mutex_lock(&g_cf_mtx);
-  /* v0.4.9: turning a slot off arms the revert (the next walk writes
+  /* turning a slot off arms the revert (the next walk writes
    * the preserved real value back into the live record); turning it on
    * disarms any leftover intent */
   if (!on && g_cf.on[slot])
@@ -5611,13 +5868,13 @@ static void cmd_real(long slot) {
     return;
   }
   pthread_mutex_lock(&g_cf_mtx);
-  /* v0.4.9: arm the revert - the next walk writes the preserved real
+  /* arm the revert - the next walk writes the preserved real
    * value back into the live record instead of leaving the fake there */
   if (g_cf.on[slot])
     g_cf.revert[slot] = true;
   g_cf.on[slot] = false;
   pthread_mutex_unlock(&g_cf_mtx);
-  /* NB (pre-0.4.9): the fake used to stay in the object until the
+  /* NB (legacy): the fake used to stay in the object until the
    * record was re-fetched from PSN and "off" only stopped enforcing it;
    * with the revert armed the preserved real value is written back on
    * the next walk (if one was ever snapshotted) */
@@ -5829,7 +6086,7 @@ static void cmd_rnpsdec_http(int fd, const char *req) {
  * work even while the cache chain is still pending.  Hosts marked dead
  * (pid gone / vmspace released) are skipped - otherwise a crashed
  * ShellUI keeps winning the pick forever and every consumer bangs into
- * its released vmspace (2026-11-13: 10 JMPATCH failures/s for 388s). */
+ * its released vmspace (observed: 10 JMPATCH failures/s for 388s).   */
 static struct mono_host *pick_host_for_diag(void) {
   for (size_t k = 0; k < g_nhosts; k++)
     if (g_hosts[k].hooked && !g_hosts[k].dead)
@@ -5841,8 +6098,9 @@ static struct mono_host *pick_host_for_diag(void) {
 }
 
 /* /dmem?addr=HEX&len=1..256 - honest host read via the dmap page walk.
- * (/mem uses the mdbg memop, which provably LIES for foreign pids:
- * round 15 caught it returning the payload's own buffer content.) */
+ * (/mem is the same dmap walk; the mdbg memop is
+ * forbidden on foreign pids - it borrows a host thread and a faulting
+ * page or a bad borrow moment kills it, the proxied-exception class.) */
 static void cmd_dmem_http(int fd, const char *req) {
   const char *p = strstr(req, "addr=");
   if (!p) {
@@ -5886,7 +6144,7 @@ static void cmd_dmem_http(int fd, const char *req) {
 /* /vmmap, /jmpatch - host vm_map walk (splay tree) + Hermes bytecode    */
 /* patch.                                                                */
 /*                                                                       */
-/* KP-safety (session verdict 2026-11-10): kernel .text is XOM under the */
+/* KP-safety (session verdict): kernel .text is XOM under the            */
 /* HV - ANY primitive touch panics, and the SDK copyout does not handle  */
 /* faults.  Therefore: (a) every kernel pointer is validated with the    */
 /* same heap heuristic the SDK uses before dereferencing (kernel .text   */
@@ -5991,14 +6249,14 @@ static int jw_vmwalk(pid_t pid, struct jw_vme *out, int max, int *reason,
     *reason = 0;
   if (seen_out)
     *seen_out = 0;
-  if (!(proc = kernel_get_proc(pid)))
+  if (!(proc = ti_sdk_get_proc(pid)))
     return -1;
-  if (kernel_copyout(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace,
+  if (ti_sdk_copyout(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace,
                      sizeof(vmspace)))
     return -1;
   if (!jw_kptr_ok(vmspace))
     return -2;
-  if (kernel_copyout(vmspace + JW_OFF_VMSPACE_ROOT, &root, sizeof(root)))
+  if (ti_sdk_copyout(vmspace + JW_OFF_VMSPACE_ROOT, &root, sizeof(root)))
     return -1;
   if (!jw_kptr_ok(root))
     return -3;
@@ -6008,7 +6266,7 @@ static int jw_vmwalk(pid_t pid, struct jw_vme *out, int max, int *reason,
   for (i = 0; i < 4096; i++) {
     if (!jw_kptr_ok(e))
       return -4;
-    if (kernel_copyout(e + 0x10, &next, sizeof(next)))
+    if (ti_sdk_copyout(e + 0x10, &next, sizeof(next)))
       return -1;
     if (!next)
       break;
@@ -6024,9 +6282,9 @@ static int jw_vmwalk(pid_t pid, struct jw_vme *out, int max, int *reason,
         *reason = 5;
       break;
     }
-    if (kernel_copyout(e + 0x20, &st, sizeof(st)) ||
-        kernel_copyout(e + 0x28, &en, sizeof(en)) ||
-        kernel_copyout(e + 0x64, &pr, sizeof(pr))) {
+    if (ti_sdk_copyout(e + 0x20, &st, sizeof(st)) ||
+        ti_sdk_copyout(e + 0x28, &en, sizeof(en)) ||
+        ti_sdk_copyout(e + 0x64, &pr, sizeof(pr))) {
       if (reason)
         *reason = 4;
       break;
@@ -6049,7 +6307,7 @@ static int jw_vmwalk(pid_t pid, struct jw_vme *out, int max, int *reason,
       out[n].prot = pr;
       n++;
     }
-    if (kernel_copyout(e + 0x08, &e, sizeof(e))) {
+    if (ti_sdk_copyout(e + 0x08, &e, sizeof(e))) {
       if (reason)
         *reason = 4;
       break;
@@ -6078,7 +6336,7 @@ struct jw_ctx {
 };
 static struct jw_ctx g_jw;
 /* JWFAST probe resume point: a tick whose budget ran out continues the
- * region walk here on the next tick (audit 2026-11-14) */
+ * region walk here on the next tick (audit)            */
 static uint64_t g_jw_cur_va;
 static int g_jw_cur_i;
 
@@ -6087,11 +6345,11 @@ static int jw_ctx_init(pid_t pid) {
 
   memset(&g_jw, 0, sizeof(g_jw));
   g_jw.pid = pid;
-  if (!(proc = kernel_get_proc(pid))) {
+  if (!(proc = ti_sdk_get_proc(pid))) {
     plog("JMPATCH: ctx get_proc(%d) failed", pid);
     return -1;
   }
-  if (kernel_copyout(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace,
+  if (ti_sdk_copyout(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace,
                      sizeof(vmspace))) {
     plog("JMPATCH: ctx vmspace copyout failed errno=%d", errno);
     return -1;
@@ -6105,9 +6363,9 @@ static int jw_ctx_init(pid_t pid) {
    * cr3 (procio.h proc_getpaddr uses the same slots).  PS5 physical DRAM
    * windows reach far above 4GB (live: ShellUI cr3=0x887965000), so the
    * sanity check is the derived dmap base, not a physical bound. */
-  if (kernel_copyout(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP + 0x20, &pml4u,
+  if (ti_sdk_copyout(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP + 0x20, &pml4u,
                      sizeof(pml4u)) ||
-      kernel_copyout(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP + 0x28, &cr3,
+      ti_sdk_copyout(vmspace + KERNEL_OFFSET_VMSPACE_VM_PMAP + 0x28, &cr3,
                      sizeof(cr3))) {
     plog("JMPATCH: ctx pmap copyout failed errno=%d", errno);
     return -1;
@@ -6144,7 +6402,7 @@ static int jw_readphys(uint64_t paddr, void *buf, size_t len) {
     return -1;
   if (((g_jw.dmap + paddr) >> 48) != 0xffffull)
     return -1;
-  return kernel_copyout((intptr_t)(g_jw.dmap + paddr), buf, len);
+  return ti_sdk_copyout((intptr_t)(g_jw.dmap + paddr), buf, len);
 }
 
 /* resolve va -> physical, 0 if not mapped (PTE-validated, KP-safe) */
@@ -6300,7 +6558,7 @@ static void cmd_vmmap_http(int fd) {
 }
 
 /* ------------------------------------------------------------------ */
-/* v0.7 /pdump: full process memory dump in the spirit of the kernel   */
+/* /pdump: full process memory dump in the spirit of the kernel        */
 /* .data dump (PS5-Sync-clock srtc_kdump_file -> kernel-11.20-data.bin).*/
 /* A self-describing file: a header + a region table, then the raw     */
 /* bytes of every readable vm_map region, streamed in 0x4000 chunks;   */
@@ -6360,8 +6618,16 @@ static void *pdump_thread(void *arg) {
   int nr = 0;
   uint64_t total = 0;
   for (int i = 0; i < n && nr < PDUMP_MAXREG; i++) {
-    if (!(ents[i].prot & 1))
-      continue; /* not readable - absent from the table */
+    /* X-only (no-R) module text is the NORM on 11.20 -
+     * every module's .text shows as xotext in the crash records and is
+     * skipped by a prot&1 filter (the first pdump lost all 166 text
+     * regions, including the whole TrophyAccessor/mono images).  The
+     * dmap walk reads any RESIDENT page regardless of the user prot
+     * bits, so accept R or X; only fully inaccessible pages (prot 0,
+     * guard) stay out of the table.  Non-resident pages simply fail
+     * their PTE lookups during the copy and are counted as failed. */
+    if (!(ents[i].prot & 5))
+      continue; /* neither readable nor executable - absent from the table */
     uint64_t len = ents[i].end - ents[i].start;
     if (!len)
       continue;
@@ -6717,7 +6983,7 @@ static void cmd_jmpatch_http(int fd) {
  * loaded; and it only ever patches the instance current at that moment.
  * The sprx libs load lazily (trophy UI / app open), so "kstuff at boot"
  * regularly lands outside every window -> trophies fail until a manual
- * open-first-then-kstuff ordering (2026-11-13 problem 1).  We therefore
+ * open-first-then-kstuff ordering (problem 1).  We therefore
  * re-apply the same 6-byte stub ourselves, idempotently, every JWFAST tick
  * while a host lives: check-before-write (skip when already stubbed - by
  * us or by kstuff), readback verify, and re-arm whenever the lib unloads
@@ -6735,42 +7001,107 @@ static const struct {
 };
 static const uint8_t kIsaStub[6] = {0xC6, 0x07, 0x00, 0x31, 0xC0, 0xC3};
 
+/* ISA GUARD - the kstuff-coexistence crash fence.
+ * kstuff's patcher faults the ISA fn page in with a FOREIGN mdbg read
+ * (userland_copyin = mdbg_copyout first, dmap write second).  A foreign
+ * read memop is executed by the kernel on a BORROWED thread of the
+ * target; on a not-yet-resident file-backed .text page the lazy page-in
+ * must sleep inside that borrowed context and the kernel answers with
+ * the proxied SIGSEGV ("copyin: ... has nonsleeping lock", rip =
+ * libkernel_sys+0x2a7c, rdi=0x11 = op 17) - the 23-capture kill-chain,
+ * Дополнение (15)/(17).  The trophy sprx pages are non-resident exactly
+ * until the trophy stack first runs, and kstuff patches the moment the
+ * lib maps - the crash window is "lib mapped, page never executed".
+ * This guard closes it from OUR side: as soon as the handle resolves,
+ * the fn page is WIRED (kstuff remote mlock - kernel context, sleeps
+ * legally) so kstuff's later mdbg fault-in read always lands on a
+ * resident page.  Runs EVERY cf tick for every live host, independent
+ * of the isa flag (the stub itself stays kstuff's job / our parity
+ * backstop in isa_patch_host_locked). */
+static void isa_guard_locked(struct mono_host *h) {
+  for (int t = 0; t < ISA_TARGET_N; t++) {
+    uint32_t handle = 0;
+    if (ti_sdk_dynlib_handle(h->pid, kIsaTargets[t].lib, &handle) != 0 ||
+        handle == 0) {
+      if (h->isa_guard_va[t]) {
+        /* (fix A): confirm the unload on two consecutive ticks
+         * before touching anything - a one-tick resolver hiccup must
+         * never unhook a healthy host */
+        h->isa_gone_runs[t]++;
+        if (h->isa_gone_runs[t] >= 2) {
+          /* lib unloaded (UI closed): the mapping is gone - drop the wire
+           * cache entry so a reload re-wires honestly (a stale entry would
+           * report success without re-mlocking the fresh page) */
+          wire_cache_drop_locked(h, h->isa_guard_va[t]);
+          h->isa_guard_va[t] = 0;
+          h->isa_gone_runs[t] = 0;
+          plogf("ISA pid=%d: %s handle gone, guard released", h->pid,
+                kIsaTargets[t].lib);
+          /* the lib unload IS the trophy-UI teardown - release this
+           * host's hooks in the same tick instead of leaving slots/seams
+           * live against a mapping that is going away */
+          teardown_dehook_locked(h);
+        }
+      }
+      continue;
+    }
+    h->isa_gone_runs[t] = 0; /* handle is back - reset the confirmation */
+    intptr_t fn = ti_sdk_dynlib_resolve(h->pid, handle, kIsaTargets[t].nid);
+    if (fn <= 0)
+      continue;
+    if (h->isa_guard_va[t] == (uint64_t)fn)
+      continue; /* already guarded; the wire cache makes re-checks free */
+    if (h->isa_guard_va[t])
+      wire_cache_drop_locked(h, h->isa_guard_va[t]); /* reload, new base */
+    if (!host_wire_locked(h, (uint64_t)fn, sizeof(kIsaStub), "isa guard"))
+      continue; /* gateway not ready / mlock failed - retry next tick */
+    h->isa_guard_va[t] = (uint64_t)fn;
+    plogf("ISA pid=%d: %s fn @0x%012llx GUARDED (page wired pre-residency)",
+          h->pid, kIsaTargets[t].lib, (unsigned long long)fn);
+  }
+}
+
 static void isa_patch_host_locked(struct mono_host *h) {
   for (int t = 0; t < ISA_TARGET_N; t++) {
     uint32_t handle = 0;
-    if (kernel_dynlib_handle(h->pid, kIsaTargets[t].lib, &handle) != 0 ||
+    if (ti_sdk_dynlib_handle(h->pid, kIsaTargets[t].lib, &handle) != 0 ||
         handle == 0) {
       if (h->isa_state[t] != 0) {
         h->isa_state[t] = 0; /* unloaded (UI closed) - re-arm for the reload */
         plogf("ISA pid=%d: %s handle gone, re-arming", h->pid,
               kIsaTargets[t].lib);
+        /* teardown release is owned by isa_guard_locked (runs every tick
+         * for every host, independent of the isa flag) */
       }
       continue;
     }
-    intptr_t fn = kernel_dynlib_resolve(h->pid, handle, kIsaTargets[t].nid);
+    intptr_t fn = ti_sdk_dynlib_resolve(h->pid, handle, kIsaTargets[t].nid);
     uint8_t cur[6];
     if (fn <= 0)
       continue;
-    /* 2026-11-15: the common case (page already faulted in) no longer
-     * issues any mdbg memop at all.  A foreign mdbg read is proxied by
-     * the kernel into a thread of the target process; a stale fn (the
-     * module unloaded/moved between resolve and memop) faults there and
-     * kills an innocent host thread (ShellUI "proxied exception" crash
-     * verdict).  The explicit fault-in stays only for a not-present
-     * page and only for a fn that still looks like a user .text VA. */
-    if (proc_read_dmap(h->pid, (uintptr_t)fn, cur, sizeof(cur)) != 0) {
-      if (!(fn > 0x1000 && fn < 0x0000800000000000ULL && !(fn & 0xf)))
-        continue;
-      uint8_t fin[6];
-      (void)mdbg_copyout(h->pid, (intptr_t)fn, fin, sizeof(fin));
-      if (proc_read_dmap(h->pid, (uintptr_t)fn, cur, sizeof(cur)) != 0)
-        continue; /* still not faulted in - the next tick catches it */
-    }
+    /* VERDICT (23 captured crashes, ONE signature): the
+     * explicit fault-in memop is FORBIDDEN, not just the stale-fn case.
+     * A foreign mdbg read is proxied into a thread of the TARGET
+     * process; on a not-yet-resident file-backed .text page the lazy
+     * page-in must SLEEP inside that borrowed context and the kernel
+     * answers with the "proxied exception" SIGSEGV ("copyin: Thread
+     * Pool Worker has nonsleeping lock").  The trophy sprx pages are
+     * non-resident exactly until the user opens the trophies - so the
+     * fault-in fired on EVERY trophy open and killed the host in the
+     * borrow lottery (the "constant crash on trophy open").
+     * Wait for residency instead: proc_read_dmap succeeds only once
+     * the page is resident, and the next tick applies the stub. */
+    if (proc_read_dmap(h->pid, (uintptr_t)fn, cur, sizeof(cur)) != 0)
+      continue; /* not resident yet - the next tick catches it */
     if (memcmp(cur, kIsaStub, sizeof(cur)) == 0) {
       if (h->isa_state[t] != 1) {
         h->isa_state[t] = 1;
         plogf("ISA pid=%d: %s stub already present @0x%012llx", h->pid,
               kIsaTargets[t].lib, (unsigned long long)fn);
+        /* a stub found live (applied by kstuff or by a previous
+         * run) still needs its page wired - the patch must survive the
+         * game-exit memory pressure that drops clean file pages */
+        host_wire_locked(h, (uint64_t)fn, sizeof(kIsaStub), "isa fn");
       }
       continue;
     }
@@ -6778,7 +7109,7 @@ static void isa_patch_host_locked(struct mono_host *h) {
      * memory, an immediate ret or an existing detour (E9/EB/FF 25) means
      * the resolve went wrong or another patcher got here first - blind
      * writing 6 bytes over an unknown target is how hosts die
-     * (audit 2026-11-14).  A refused entry is retried: the page may
+     * (audit).  A refused entry is retried: the page may
      * simply not have been fully faulted in yet. */
     static const uint8_t isa_zero6[6] = {0};
     if (memcmp(cur, isa_zero6, sizeof(cur)) == 0 || cur[0] == 0xC3 ||
@@ -6799,12 +7130,20 @@ static void isa_patch_host_locked(struct mono_host *h) {
                         sizeof(kIsaStub)) == 0 &&
         proc_read_dmap(h->pid, (uintptr_t)fn, rb, sizeof(rb)) == 0 &&
         memcmp(rb, kIsaStub, sizeof(rb)) == 0) {
-      h->isa_state[t] = 1;
-      plogf("ISA pid=%d: %s!%s @0x%012llx -> offline stub applied "
-            "(was %02x %02x %02x %02x %02x %02x)",
-            h->pid, kIsaTargets[t].lib, kIsaTargets[t].nid,
-            (unsigned long long)fn, cur[0], cur[1], cur[2], cur[3], cur[4],
-            cur[5]);
+      /* wire the patched page, or the clean file page drops and
+       * the native prologue comes back on the refault */
+      if (host_wire_locked(h, (uint64_t)fn, sizeof(kIsaStub), "isa fn")) {
+        h->isa_state[t] = 1;
+        plogf("ISA pid=%d: %s!%s @0x%012llx -> offline stub applied "
+              "(was %02x %02x %02x %02x %02x %02x)",
+              h->pid, kIsaTargets[t].lib, kIsaTargets[t].nid,
+              (unsigned long long)fn, cur[0], cur[1], cur[2], cur[3], cur[4],
+              cur[5]);
+      } else if (h->isa_state[t] != 2) {
+        h->isa_state[t] = 2; /* retry on the next tick, log only once */
+        plogf("ISA pid=%d: %s native @0x%012llx, page not wired - retrying",
+              h->pid, kIsaTargets[t].lib, (unsigned long long)fn);
+      }
     } else if (h->isa_state[t] != 2) {
       h->isa_state[t] = 2; /* retry on the next tick, log only once */
       plogf("ISA pid=%d: %s native @0x%012llx, stub write failed - retrying",
@@ -6831,7 +7170,7 @@ static void isa_patch_host_locked(struct mono_host *h) {
 #define JWFAST_MAGIC   0x03bc1fc6ull /* "c6 1f bc 03" little-endian */
 /* after this many consecutive jw_ctx_init failures (~3s at the 100ms
  * tick) the picked host is marked dead and a host rescan is forced -
- * self-recovery after a ShellUI crash (2026-11-13: the engine stayed
+ * self-recovery after a ShellUI crash (the engine stayed
  * blind from host death to its own death, spamming JMPATCH ctx
  * failures 10x/s and never noticing the respawned ShellUI) */
 #define JW_CTX_FAIL_RESYNC 30
@@ -6845,7 +7184,7 @@ static void isa_patch_host_locked(struct mono_host *h) {
 #endif
 /* probe budget per tick: the full region walk under g_hosts_mtx would
  * hold the lock for hundreds of ms on a big address space and starve
- * the cachefake ticker + every HTTP command (audit 2026-11-14) */
+ * the cachefake ticker + every HTTP command (audit)            */
 #define JWFAST_BUDGET_MS 50
 
 /* monotonic milliseconds - time() has 1s granularity, useless for a
@@ -6867,7 +7206,7 @@ static int jw_readphys_off(uint64_t paddr, size_t off, void *buf,
     return -1;
   if (((g_jw.dmap + paddr + off) >> 48) != 0xffffull)
     return -1;
-  return kernel_copyout((intptr_t)(g_jw.dmap + paddr + off), buf, len);
+  return ti_sdk_copyout((intptr_t)(g_jw.dmap + paddr + off), buf, len);
 }
 
 /* va -> buf through the jw PTE walk, page-crossing safe.  Caller holds
@@ -6898,27 +7237,39 @@ static void *jw_fast_thread(void *arg) {
   plog("JWFAST: patch-on-decrypt prober started (100ms)");
   while (g_http_run) {
     usleep(JWFAST_TICK_US);
+    /* the ISA guard lives HERE now (was the cf ticker): it must
+     * run on the 100ms cadence in EVERY mode - fwd mode included, and
+     * while the primary-init hold is active - because it is protective
+     * wiring for kstuff's fault-in reader, which waits for neither. */
+    pthread_mutex_lock(&g_hosts_mtx);
+    for (size_t k = 0; k < g_nhosts; k++) {
+      struct mono_host *hg = &g_hosts[k];
+      if (!hg->pid || hg->dead)
+        continue;
+      isa_guard_locked(hg);
+    }
+    pthread_mutex_unlock(&g_hosts_mtx);
     if (g_fwd_mode)
       continue; /* coexistence: the auto engine owns the bundle patches */
     struct mono_host *h;
     pthread_mutex_lock(&g_hosts_mtx);
     h = pick_host_for_diag();
     if (h && !patches_allowed()) {
-      /* 0.5.2 primary-init hold: the JWFAST tick does NOTHING while held.
+      /* primary-init hold: the JWFAST tick does NOTHING while held.
        * kstuff's stub is NOT touched - kstuff alone on boot works, and
        * stripping its premature stub back to native sent both trophy
-       * opens to TitleOnlineScreen (0.5.1 run A), which is why the strip
+       * opens to TitleOnlineScreen (verified in an A/B run), which is why the strip
        * path was removed.  ctx_fail is not counted here on purpose: we
        * are not even trying to init the context yet.  The bundle patch
        * walk stays held until the init marker (ObjectCache populated -
        * probed by the cf ticker) or a manual GET /rescan. */
     } else if (h && jw_ctx_init(h->pid) == 0) {
       ctx_fail = 0;
-      /* 0.5.1: the ISA apply is retired behind config "isa" (default
+      /* the ISA apply is retired behind config "isa" (default
        * off) - a stub that lands before the stack's first initialization
        * breaks trophy opens for the whole ShellUI session, and after a
        * clean initialization the stub is simply not needed here. */
-      if (g_isa_want)
+      if (g_isa_want && g_hooks_want)
         isa_patch_host_locked(h);
       struct jw_vme *ents = g_jw_ents;
       int n = jw_vmwalk(h->pid, ents,
@@ -6926,7 +7277,7 @@ static void *jw_fast_thread(void *arg) {
                         NULL);
       /* per-tick probe budget with a resume cursor: when the budget runs
        * out mid-walk, the next tick continues from where this one stopped
-       * instead of restarting from the first region (audit 2026-11-14) */
+       * instead of restarting from the first region (audit)            */
       uint64_t t0 = jw_mono_ms();
       bool budget_out = false;
       int start_i = g_jw_cur_i;
@@ -7001,10 +7352,10 @@ static void *jw_fast_thread(void *arg) {
           plog("JWFAST: host pid=%d dead after %d ctx failures - "
                "forcing rescan",
                h->pid, JW_CTX_FAIL_RESYNC);
-          /* 0.5.2: the respawned ShellUI must run its own first clean
+          /* the respawned ShellUI must run its own first clean
            * initialization too - re-engage the hold until its own init
            * marker (populated ObjectCache, armed on the first populated
-           * probe since 0.7), otherwise the writers would race the new
+           * probe), otherwise the writers would race the new
            * session's init exactly like on boot.  The new host starts
            * with a fresh cf_init_latched, so only its own init counts. */
           if (g_init_seen) {
@@ -7027,7 +7378,7 @@ static void *jw_fast_thread(void *arg) {
 }
 
 /* ---- crash-catcher: armed-host death watch + evidence capture -------
- * Diagnostic build 0.4.5: when an armed host (a process with the
+ * When an armed host (a process with the
  * installed mono hooks / cachefake) dies, every consumer-relevant datum
  * is captured BEFORE the console reboots:
  *   (1) a log stamp with T+ from the last control command and the last
@@ -7195,7 +7546,7 @@ static void *cc_watch_thread(void *arg) {
         cur[ncur++] = g_hosts[k].pid;
     pthread_mutex_unlock(&g_hosts_mtx);
     /* a pid that is alive again kernel-wise is eligible for capture once
-     * more.  NOTE (2026-11-19): this MUST be a kill() liveness probe -
+     * more.  NOTE: this MUST be a kill() liveness probe -
      * the host table keeps crashed ShellUI pids registered (hooked stays
      * set), so membership in cur[] purged dead pids from `captured` every
      * poll and the catcher re-captured the same death every cooldown. */
@@ -7239,7 +7590,7 @@ static void *cc_watch_thread(void *arg) {
  * command uses).  The only call site is 0x56963; the caller resumes at
  * 0x56968 and reads eax (args.error).  A 5-byte E9 at the seam (it eats
  * "push rbp; mov rbp,rsp; push r15") redirects into a cave in the RX
- * tail of this module's own .text mapping (2026-11-22 rebuild-proof X
+ * tail of this module's own .text mapping (rebuild-proof X
  * migration: executable bytes live in already-executable mappings, the
  * entry prot R|X survives mapping rebuilds - the old RW-padding page
  * 0x94000 lost its kernel_mprotect X on every rebuild and the first
@@ -7261,18 +7612,18 @@ static void *cc_watch_thread(void *arg) {
 #define NE_SEAM_CONT  0x5e1e6 /* unused: cont re-executed inside trampoline */
 #define NE_CALLSITE   0x56963
 #define NE_RETC       0x56968
-/* Cave CODE moved into the RX tail of the .text mapping (2026-11-22
- * rebuild-proof X migration - see the merge-cave note in fake_offsets.h):
- * .text va 0..0x5FB2E, tail padding 0x5FB2E..0x60000 on page 0x5F000.
- * The slot block stays in the RW padding (entry prot R|W survives
- * rebuilds by itself).  The RX tail is 1234 bytes: tramp 36 @0x5FB40 +
- * body 485 @0x5FB80 fit with over 700 bytes spare. */
+/* the tramp/body CODE lives in the NE RX tail (NE_CAVE_T /
+ * NE_CAVE_2), wired before the first write.  The
+ * defines below are the live targets, and NE_CAVE_T_LEGACY (0x94700)
+ * stays an adopt anchor: a seam left by an older engine run still
+ * points there and is adopted by ne_install.  The slot block stays in
+ * the NE RW padding (entry prot R|W survives rebuilds by itself). */
 #define NE_CODE_PAGE  0x5F000
 #define NE_CAVE_T     0x5FB40
 #define NE_CAVE_2     0x5FB80
 /* slot block (DATA, RW linker slack - unchanged by the RX migration) */
 #define NE_SLOTS      0x94980
-/* RETIRED RW-page addresses (pre-2026-11-22 payloads): kept ONLY so
+/* RETIRED RW-page addresses (pre-rework payloads): kept ONLY so
  * ne_install can adopt a seam left by an older engine run on a live
  * host (legacy tramp 0x94700, body 0x94780). */
 #define NE_CAVE_PAGE  0x94000
@@ -7289,11 +7640,9 @@ static void *cc_watch_thread(void *arg) {
 #define NE_SL_HBCLEN  0x3c /* u32 HBC length from the container header (f24) */
 #define NE_SLOTS_LEN  0x40
 
-/* Tramp/body are anchored to the RX-tail bases (0x5FB40/0x5FB80): every
- * disp32 below was recomputed for them (buf/size/HDROK/HBCLEN, the
- * HIT/RUN counters -> NE_SLOTS at 0x94980, lea -> cave2, final jmps ->
- * 0x5e1e6 / 0x56968; verified offline against the retired-array targets
- * before the move). */
+/* Tramp/body TEMPLATES, anchored to the retired RX-tail bases
+ * (0x5FB40/0x5FB80): every disp32 below targets a module-relative RVA
+ * and is REBASED per host into g_ne_tramp_cur / g_ne_body_cur. */
 static const uint8_t ne_tramp[36] = {
   0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x48, 0x89, 0x3d, 0x3b, 0x4e, 0x03, 0x00, 0x48, 0x89, 0x35,
   0x3c, 0x4e, 0x03, 0x00, 0x48, 0x8d, 0x05, 0x25, 0x00, 0x00, 0x00, 0x48, 0x89, 0x45, 0x08, 0xe9,
@@ -7339,31 +7688,114 @@ static pid_t g_ne_pid;
 static uint64_t g_ne_map;
 static uint32_t g_ne_run25, g_ne_run13;
 static bool g_ne_probe_logged;
+static uint8_t g_ne_seam_ref[5]; /* installed seam E9 (wd reference) */
+
+/* per-host rebase of the NE templates.  Every rip-relative reference is
+ * classified by ne_rebase_scan.py (crash8, verified offline against
+ * both templates):
+ *  - REBASE: refs into the NE slot block (buf/size/eax/hit/run/hdrok)
+ *    and the two module exits (tramp jmp -> NE_SEAM_CONT 0x5e1e6, body
+ *    jmp -> NE_RETC 0x56968).  New disp = (NE_base + rva) - (cave + rip).
+ *  - VERIFY-ONLY (rebase=false): refs whose target MOVES WITH THE IMAGE
+ *    - the intra-body jumps (loop back to body+187, exit tail at
+ *    body+474) and the tramp lea -> body (kept at the fixed +0x40
+ *    delta, so the baked disp 0x25 stays valid).  A rigid move shifts
+ *    rip and target by the same delta; the bytes are re-checked, not
+ *    rewritten.
+ *  - body off=279 is a FALSE match (81 fa cmp opcode bytes read as
+ *    0f 81 by the scanner) - excluded from the table. */
+struct ne_disp_fix {
+  uint16_t off;  /* instruction offset in the image          */
+  uint16_t disp; /* disp32 byte offset in the image          */
+  uint16_t rip;  /* rip position after the whole instruction */
+  uint32_t rva;  /* module-relative target (NE mapbase)      */
+  bool rebase;   /* false = layout-preserved, verify only    */
+};
+static const struct ne_disp_fix k_ne_tramp_fx[] = {
+    {6, 9, 13, 0x94988, true},    /* mov [rip+d32],rdi -> NE_SL_BUF  */
+    {13, 16, 20, 0x94990, true},  /* mov [rip+d32],rsi -> NE_SL_SIZE */
+    {20, 23, 27, 0x5FB80, false}, /* lea rax,[rip+25h] -> body (+0x40 kept) */
+    {31, 32, 36, 0x5E1E6, true},  /* jmp rel32 -> NE_SEAM_CONT       */
+};
+static const struct ne_disp_fix k_ne_body_fx[] = {
+    {0, 2, 6, 0x94980, true},     /* mov [rip+d32],eax -> NE_SL_EAX  */
+    {6, 9, 13, 0x94988, true},    /* mov rax,[rip+d32] -> NE_SL_BUF  */
+    {13, 16, 20, 0x94990, true},  /* mov rdx,[rip+d32] -> NE_SL_SIZE */
+    {20, 22, 30, 0x949B8, true},  /* mov dword [rip+d32],0 -> HDROK  */
+    {81, 83, 91, 0x949B8, true},  /* mov dword [rip+d32],1 -> HDROK  */
+    {96, 98, 106, 0x949B8, true}, /* mov dword [rip+d32],2 -> HDROK  */
+    {147, 148, 152, 0x5FD5A, false}, /* e9 -> body+474 (exit tail)   */
+    {160, 161, 166, 0x5FD5A, false}, /* 0f 87 -> body+474            */
+    {292, 295, 299, 0x94998, true},  /* mov [rip+d32],rax -> HIT25   */
+    {299, 301, 305, 0x949A0, true},  /* inc dword [rip+d32] -> RUN25 */
+    {316, 317, 322, 0x5FC3B, false}, /* 0f 85 -> body+187 (loop)     */
+    {332, 333, 338, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {345, 346, 351, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {367, 368, 373, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {373, 374, 378, 0x5FC3B, false}, /* e9 -> body+187               */
+    {385, 386, 391, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {398, 399, 404, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {411, 412, 417, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {424, 425, 430, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {437, 438, 443, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {450, 451, 456, 0x5FC3B, false}, /* 0f 85 -> body+187            */
+    {456, 459, 463, 0x949A8, true},  /* mov [rip+d32],rax -> HIT13   */
+    {463, 465, 469, 0x949B0, true},  /* inc dword [rip+d32] -> RUN13 */
+    {469, 470, 474, 0x5FC3B, false}, /* e9 -> body+187               */
+    {474, 476, 480, 0x94980, true},  /* mov eax,[rip+d32] -> NE_SL_EAX */
+    {480, 481, 485, 0x56968, true},  /* jmp rel32 -> NE_RETC         */
+};
+/* the rebased per-host images (g_ne_cave_base = tramp VA in the NE RX
+ * tail; body = tramp + 0x40).  g_ne_cur_ok = images match the CURRENT
+ * host (mapbase + RX tail); set false whenever either changes. */
+static uint8_t g_ne_tramp_cur[sizeof(ne_tramp)];
+static uint8_t g_ne_body_cur[sizeof(ne_body)];
+static uint64_t g_ne_cave_base;
+static bool g_ne_cur_ok;
+
+static bool ne_fix_array(const uint8_t *src, size_t len,
+                         const struct ne_disp_fix *fx, size_t nfx,
+                         uint64_t img_va, uint64_t ne_base, uint8_t *dst) {
+  memcpy(dst, src, len);
+  for (size_t i = 0; i < nfx; i++) {
+    const struct ne_disp_fix *f = &fx[i];
+    if (!f->rebase)
+      continue; /* layout-preserved: the moved image keeps these bytes */
+    int64_t d64 = (int64_t)(ne_base + f->rva) - (int64_t)(img_va + f->rip);
+    if (d64 < INT32_MIN || d64 > INT32_MAX)
+      return false; /* caller logs once */
+    int32_t d = (int32_t)d64;
+    memcpy(dst + f->disp, &d, 4);
+  }
+  return true;
+}
 
 /* ------------------------------------------------------------------ */
-/* Cave watchdog (2026-11-19, retargeted 2026-11-22): per-tick self-heal
- * for the lost-X page rebuild.  VERDICT: the arm-time kernel_mprotect
- * (RWX) writes the X bit ONLY into the leaf PTE; when the kernel
- * rebuilds the mapping under memory pressure (page-out/page-in,
- * superpage demote) the page returns with the vm_map_entry prot (R|W
- * for the TA/NE RW padding) and the first fetch of a cave faults
- * exactly at its E9 target - both SceShellUI SIGSEGVs hit IP = cave+0
- * while the SH stub on the SAME page had been executed minutes earlier
- * (bytes fine, X gone).  FIX (2026-11-22): all exec code moved into RX
- * .text tails (entry prot R|X survives rebuilds by itself), so the
- * watchdog is now TELEMETRY for the RX pages (idx 0/1) plus a real
- * re-assert guard for the one exec-patched page that must stay RW:
- * the legacy /rnarm RN caves on the retired TA RW page (idx 2). */
+/* Cave watchdog: per-tick self-heal for
+ * the exec pages.  History: the kernel rebuilds mappings under memory
+ * pressure and a leaf-PTE-only X bit is lost (both SceShellUI
+ * SIGSEGVs fetched cave+0 with bytes fine, X gone) -> the RX .text
+ * tails turned out to be clean droppable FILE pages (the crash #7/#8
+ * refault-to-zeros verdict) -> the anon cave home that replaced them
+ * killed the host three more ways (#9 NX-resident stubs, #10 dropped
+ * home, #11 dirty-pin falsified) -> the wire rework went back in-image
+ * architecture), with every hosting page WIRED (kstuff remote mlock).
+ * A wired page cannot be dropped, so there is nothing left to re-assert
+ * for the in-image code and the watchdog keeps only the ONE real PTE
+ * guard: the legacy /rnarm RN caves on the TA RW page, whose X lives in
+ * a raised leaf PTE (idx 2). */
 
 #define WD_BYTES_MAX 512
 _Static_assert(sizeof(ne_body) <= WD_BYTES_MAX, "wd buffer too small");
 
-/* PTE probe + RWX re-assert for one exec-patched page.  idx: 0 = TA RX
- * code page 0x75000, 1 = NE RX code page 0x5F000, 2 = legacy TA RW page
- * 0xFF000 (only watched while the /rnarm RN caves are armed there;
- * log rate-limit slot).  A failed probe = page not resident right now:
- * it pages back in with the entry prot (no X), so it is treated exactly
- * like a lost-X leaf. */
+/* PTE probe + RWX re-assert for one exec page.  idx 2 = the legacy
+ * /rnarm RN caves on the TA RW page 0xFF000 (only watched while they
+ * are armed; log rate-limit slot) - the one REAL guard left, because
+ * the kernel_mprotect X of that page lives only in the leaf PTE and is
+ * lost when the page is dropped and refaulted.  The in-image code pages
+ * carry X in their own entry and are wired, so they need no probing.  A
+ * failed probe = page not resident right now: it comes back without X,
+ * hence the re-assert. */
 static void wd_page_locked(struct mono_host *h, unsigned idx,
                            const char *tag, uint64_t page) {
   uint64_t pa, plen, pte = 0;
@@ -7372,7 +7804,7 @@ static void wd_page_locked(struct mono_host *h, unsigned idx,
     h->wd_x_run[idx] = 0; /* healthy again */
     return;
   }
-  bool ok = kernel_mprotect(h->pid, (intptr_t)page, 0x1000, 7) == 0;
+  bool ok = ti_sdk_mprotect(h->pid, (intptr_t)page, 0x1000, 7) == 0;
   h->wd_x_run[idx]++;
   if (h->wd_x_run[idx] == 1 || (h->wd_x_run[idx] % 100) == 0) {
     if (!ok)
@@ -7395,9 +7827,20 @@ static void wd_bytes_locked(struct mono_host *h, const char *tag, uint64_t va,
   uint8_t rb[WD_BYTES_MAX];
   if (n == 0 || n > sizeof(rb))
     return;
-  if (proc_read_dmap(h->pid, (uintptr_t)va, rb, n) != 0)
-    return; /* unreadable (paged out / dying host): the page watchdog
-             * owns the X question, there is nothing to compare */
+  if (proc_read_dmap(h->pid, (uintptr_t)va, rb, n) != 0) {
+    /* unreadable used to be a SILENT skip - a dropped page could
+     * sit undetected for minutes until the host fetched it (the wd
+     * logged nothing in all three crash sessions).  Count and log it
+     * (rate-limited); the wire (mlock) makes a permanent drop
+     * impossible, so a persistent unreadable here is itself worth
+     * surfacing. */
+    h->wd_b_unread++;
+    if (h->wd_b_unread == 1 || (h->wd_b_unread % 64) == 0)
+      plogf("wd pid=%d: %s unreadable (page not resident?) - skip (run %u)",
+            h->pid, tag, h->wd_b_unread);
+    return;
+  }
+  h->wd_b_unread = 0;
   if (memcmp(rb, ref, n) == 0)
     return;
   size_t off = 0;
@@ -7417,74 +7860,275 @@ static void wd_bytes_locked(struct mono_host *h, const char *tag, uint64_t va,
 }
 
 /* every exec-patched region of one host, both protections, one call.
- * Caller holds g_hosts_mtx and has filtered dead/unsane hosts. */
+ * Caller holds g_hosts_mtx and has filtered dead/unsane hosts.
+ * All engine CODE is back in the target's own image (TA RX
+ * tail / RW padding, NE RX caves) and every hosting page is WIRED -
+ * the crash-#10 correction of the old assumption still stands (a clean
+ * anon page IS discardable, foreign code DOES touch the host via mdbg
+ * op-17), but a WIRED page can neither drop nor fault-garbage under a
+ * foreign read, which is what finally closes the kill-chain.  What
+ * remains here is (a) the durable install driver (the rehook calls -
+ * the try_installs attempt cap stops calling install_cachefake, but
+ * this loop runs every tick for the life of the host), (b) the byte
+ * watches over the wired in-image code/seam regions, and (c) the slot
+ * consistency backstops. */
 static void wd_caves_locked(struct mono_host *h) {
-  /* idx 0: the TA .text RX tail (page 0x75000) hosts ALL TA exec code
-   * now - mf cave (0x75E00), mf2 cave (0x75EB0), both SH stubs
-   * (0x75D00/0x75D80) - one leaf PTE covers them all.  Telemetry: the
-   * entry prot R|X should keep it executable through rebuilds. */
-  if (h->mf_ok || h->mf2_ok || h->sh_ok)
-    wd_page_locked(h, 0, "ta-rx", h->map_ta + TA_RX_CODE_PAGE);
-  if (h->mf_ok && g_mf_cave_ref_ok)
-    wd_bytes_locked(h, "mf cave", h->map_ta + MF_CAVE_CODE_OFF,
-                    g_mf_cave_ref, MF_CAVE_LEN);
-  if (h->mf2_ok && g_mf2_cave_ref_ok)
-    wd_bytes_locked(h, "mf2 cave", h->map_ta + UR1_CAVE_CODE_OFF,
-                    g_mf2_cave_ref, UR1_CAVE_LEN);
-  /* SH stubs: static emitted bytes; clamp to the region each stub owns -
-   * never compare past SH_TR_CODE_OFF (UR) / SH_TR_CODE_OFF+0x80 (TR),
-   * where the next stub's slot begins in the RX tail */
-  if (h->sh_ok && sh_built) {
-    size_t n = sh_ur_len < (SH_TR_CODE_OFF - SH_UR_CODE_OFF)
-                   ? sh_ur_len
-                   : (SH_TR_CODE_OFF - SH_UR_CODE_OFF);
-    wd_bytes_locked(h, "sh ur stub", h->map_ta + SH_UR_CODE_OFF, sh_ur_stub, n);
-    n = sh_tr_len < (MF_CAVE_CODE_OFF - SH_TR_CODE_OFF)
-            ? sh_tr_len
-            : (MF_CAVE_CODE_OFF - SH_TR_CODE_OFF);
-    wd_bytes_locked(h, "sh tr stub", h->map_ta + SH_TR_CODE_OFF, sh_tr_stub, n);
+  /* rehook: the installers self-gate (wire checks, seam adopt checks)
+   * and are cheap when there is nothing to do */
+  if (h->map_ta) {
+    if (!h->mf_ok)
+      mf_install(h);
+    if (!h->mf2_ok)
+      mf2_install(h);
+    if (!h->sh_ok || !h->sh_armed[0] || !h->sh_armed[1])
+      sh_try_locked(h);
+    /* upgrade an UNWIRED boot arm the moment the kstuff gateway
+     * rises - the wire is the drop/refault guarantee (the crash
+     * #9/#10/#11 kill-chain).  mlock is idempotent and the wire cache
+     * dedups, so this is one cheap pass; until it lands the byte
+     * watches below keep guarding the pages. */
+    if ((h->mf_unwired || h->mf2_unwired) && kstuff_ready()) {
+      if (h->mf_unwired &&
+          host_wire_locked(h, h->mf_seam, 5, "mf seam") &&
+          host_wire_locked(h, h->map_ta + MF_CAVE_CODE_OFF, MF_CAVE_LEN,
+                           "mf cave") &&
+          host_wire_locked(h, h->map_ta + MERGE_BLOCK_OFF, MF_BLOCK_LEN,
+                           "mf block")) {
+        h->mf_unwired = false;
+        plogf("wd pid=%d: mf pages wired (gateway up) - boot arm upgraded",
+              h->pid);
+      }
+      if (h->mf2_unwired &&
+          host_wire_locked(h, h->mf2_seam, 6, "mf2 seam") &&
+          host_wire_locked(h, h->map_ta + UR1_CAVE_CODE_OFF, UR1_CAVE_LEN,
+                           "mf2 cave")) {
+        h->mf2_unwired = false;
+        plogf("wd pid=%d: mf2 pages wired (gateway up) - boot arm upgraded",
+              h->pid);
+      }
+    }
+  } else if (h->ta_rearm) {
+    /* (fix A): post-teardown re-acquire.  The dehook released the
+     * hooks and forgot the base because the reload RE-RANDOMISES it -
+     * the host must be resolved from the handle up.  This loop is the
+     * only driver that runs every tick for a hooked host (scan windows
+     * are closed in steady state), so the reload poll lives here,
+     * rate-limited to ~1 s at the 10 Hz wd rate.  The installers below
+     * pick the host up on the next tick and self-verify every byte
+     * before writing, so a half-warmed reload fails cheap and retries. */
+    if (h->ta_rearm_wait > 0) {
+      h->ta_rearm_wait--;
+    } else {
+      h->ta_rearm_wait = 10; /* ~1 s between polls */
+      uint32_t ht = 0;
+      if (module_handle(h->pid, kTa1, kTa2, &ht) == 0 && ht) {
+        errno = 0;
+        intptr_t t = ti_sdk_dynlib_mapbase_addr(h->pid, ht);
+        if (t > 0) {
+          h->h_ta = ht;
+          h->map_ta = (uint64_t)t;
+          h->ta_rearm = false;
+          h->ta_rearm_wait = 0;
+          plogf("wd pid=%d: TA re-acquired after teardown, handle=0x%x "
+                "base=0x%012" PRIx64 " - rehooking",
+                h->pid, ht, (unsigned long long)t);
+        }
+      }
+    }
   }
-  /* idx 1: the NE .text RX tail (page 0x5F000) - tramp + body caves;
-   * the slot block is RW runtime data - deliberately not watched */
-  if (g_ne_installed && g_ne_pid == h->pid && g_ne_map) {
-    wd_page_locked(h, 1, "ne-rx", g_ne_map + NE_CODE_PAGE);
-    wd_bytes_locked(h, "ne tramp", g_ne_map + NE_CAVE_T, ne_tramp,
-                    sizeof(ne_tramp));
-    wd_bytes_locked(h, "ne body", g_ne_map + NE_CAVE_2, ne_body,
-                    sizeof(ne_body));
+  if (g_ne_map && g_ne_pid == h->pid && !g_ne_installed)
+    ne_install(h); /* restages caves + rewrites the seam when ready */
+
+  /* caves: in-image (TA RX tail) and wired - the byte watch catches any
+   * OTHER corruptor; a drop cannot happen any more */
+  if (h->mf_ok && h->mf_img_ok)
+    wd_bytes_locked(h, "mf cave", h->map_ta + MF_CAVE_CODE_OFF, h->mf_img,
+                    sizeof(h->mf_img));
+  if (h->mf2_ok && h->mf2_img_ok)
+    wd_bytes_locked(h, "mf2 cave", h->map_ta + UR1_CAVE_CODE_OFF, h->mf2_img,
+                    sizeof(h->mf2_img));
+  /* seams: runtime-computed E9s in file-backed .text - wired too, but
+   * keep the watch against the bytes installed at arm time (any drift
+   * = a foreign writer or a mapping rebuild) and rehook */
+  if (h->mf_ok)
+    wd_bytes_locked(h, "mf seam", h->mf_seam, h->mf_jmp, 5);
+  if (h->mf2_ok)
+    wd_bytes_locked(h, "mf2 seam", h->mf2_seam, h->mf2_jmp, 5);
+  if (g_ne_installed && g_ne_pid == h->pid && g_ne_map)
+    wd_bytes_locked(h, "ne seam", g_ne_map + NE_SEAM, g_ne_seam_ref, 5);
+  /* SH pad stubs + entries: compare the emitted images (12B stub in the
+   * NOP fill in front of each body) and the 2-byte EB F2s at the body
+   * entries.  A page drop refaults both to stock in one step - the
+   * watches catch it and rewrite our bytes while the mapping is still
+   * the one we armed (the plausible-slot gate below covers a reload). */
+  if (h->sh_ok) {
+    if (h->sh_armed[0])
+      wd_bytes_locked(h, "sh ur pad", h->sh_stub_va[0], h->sh_ur_img,
+                      SH_STUB_LEN);
+    if (h->sh_armed[1])
+      wd_bytes_locked(h, "sh tr pad", h->sh_stub_va[1], h->sh_tr_img,
+                      SH_STUB_LEN);
+    /* the UR/TR PLT slots (0x104E98/0x104F18) are crash-critical: they
+     * must ALWAYS hold the stock body VA (no engine VA is published
+     * in them - the hook lives in the entry detour, and the stock body is
+     * what every reader - kernel-context readers included - must keep
+     * seeing).  A dropped .bss slot page refaults ZERO and the next
+     * GetOrCreate would jump to 0: verify and restore the stock value
+     * on drift.  The unreadable path is the teardown detector (
+     * fix B, unchanged). */
+    for (int t = 0; t < 2; t++) {
+      static const uint64_t w_slot_off[2] = {TA_SLOT_UR, TA_SLOT_TR};
+      uint64_t v, want = h->sh_orig[t];
+      if (!h->sh_armed[t] || !want)
+        continue;
+      if (rd_u64(h->pid, (uintptr_t)(h->map_ta + w_slot_off[t]), &v) != 0) {
+        /* (fix B): an armed slot that cannot be read three ticks in
+         * a row is the module mapping going away (the evening
+         * teardown race).  Release the hooks instead of re-pointing a
+         * slot that lives in a mapping about to be unmapped. */
+        h->sh_unread[t]++;
+        if (h->sh_unread[t] >= 3) {
+          plogf("wd pid=%d: %s slot unreadable %d tick(s) in a row - "
+                "teardown dehook",
+                h->pid, t == 0 ? "UR" : "TR", h->sh_unread[t]);
+          teardown_dehook_locked(h);
+          return;
+        }
+        continue;
+      }
+      h->sh_unread[t] = 0;
+      if (v == want)
+        continue;
+      /* only restore a slot whose value is explainable: 0 (a dropped
+       * slot page refaults zero) or a body inside the TA image (the
+       * loader re-initialised it after a reload).  Anything else means
+       * the mapping is not the one we armed - restore instead of
+       * writing blind into it. */
+      bool plausible =
+          v == 0 || (v >= h->map_ta + TA_TEXT_LO && v < h->map_ta + TA_TEXT_HI);
+      if (!plausible) {
+        plogf("wd pid=%d: %s slot holds a foreign value 0x%016llx - "
+              "teardown dehook",
+              h->pid, t == 0 ? "UR" : "TR", v);
+        teardown_dehook_locked(h);
+        return;
+      }
+      if (proc_write_dmap(h->pid, (uintptr_t)(h->map_ta + w_slot_off[t]),
+                          &want, 8) != 0) {
+        plogf("wd pid=%d: %s slot restore write failed errno=%d",
+              h->pid, t == 0 ? "UR" : "TR", errno);
+        continue;
+      }
+      {
+        uint64_t rb = 0;
+        if (rd_u64(h->pid, (uintptr_t)(h->map_ta + w_slot_off[t]), &rb) == 0 &&
+            rb == want)
+          plogf("wd pid=%d: %s slot restored -> stock body 0x%012llx "
+                "(was 0x%016llx)",
+                h->pid, t == 0 ? "UR" : "TR",
+                (unsigned long long)want, (unsigned long long)v);
+        else
+          plogf("wd pid=%d: %s slot restore FAILED (readback 0x%016llx)",
+                h->pid, t == 0 ? "UR" : "TR", (unsigned long long)rb);
+      }
+    }
+    /* the entry EB F2s: byte-watch them like the mf/mf2 seams - a module
+     * reload re-inits stock bytes (the wd restores OUR bytes only while
+     * the mapping is still the one we armed; the plausible-slot gate
+     * above covers the reload case) */
+    for (int t = 0; t < 2; t++)
+      if (h->sh_armed[t] && h->sh_orig[t])
+        wd_bytes_locked(h, t == 0 ? "sh ur entry" : "sh tr entry",
+                        h->sh_orig[t], h->sh_entry_jmp[t], 2);
   }
-  /* idx 2: the legacy RN caves (/rnarm, 245B) did NOT fit in the RX
-   * tail after the SH/mf/mf2 code - they stay on the retired RW page,
-   * whose kernel_mprotect X lives only in the leaf PTE: this one is a
-   * REAL re-assert guard, not just telemetry */
+  /* NE tramp + body (in-image RX tail, per-host rebased images).  Gated
+   * WITHOUT g_ne_installed so a dehooked/seam-pending state keeps the
+   * staged caves verified for the rehook. */
+  if (g_ne_pid == h->pid && g_ne_map && g_ne_cur_ok) {
+    wd_bytes_locked(h, "ne tramp", g_ne_cave_base, g_ne_tramp_cur,
+                    sizeof(g_ne_tramp_cur));
+    wd_bytes_locked(h, "ne body", g_ne_cave_base + 0x40, g_ne_body_cur,
+                    sizeof(g_ne_body_cur));
+  }
+  /* idx 2: the legacy RN caves (/rnarm, 245B) stay on the RW padding
+   * page, whose kernel_mprotect X lives only in the leaf PTE: this one
+   * is a REAL re-assert guard, not just telemetry */
   if ((h->rn_ok || h->rn2_ok || h->rn5_ok) && h->map_ta)
     wd_page_locked(h, 2, "rn-rw", h->map_ta + (MERGE_CAVE_OFF & ~0xFFFUL));
 }
 
 /* arm the decrypt seam in the host's libNativeExtensions (once per host) */
 static bool ne_install(struct mono_host *h) {
+  static bool logged_mod;  /* "module not found" one-shot per wait */
+  static bool logged_range; /* disp-range one-shot per wait */
+  if (!g_hooks_want)
+    return false; /* kill-switch "hooks": no new seams (an already
+                   * armed NE cave keeps running - /restore disarms) */
   if (g_ne_installed && g_ne_pid == h->pid)
     return true;
+  if (g_ne_pid != h->pid)
+    g_ne_cur_ok = false; /* host changed - rebase for the new mapbase */
   uint32_t hk = 0;
   if (module_handle(h->pid, "libNativeExtensions.sprx",
                     "libNativeExtensions.prx", &hk) != 0) {
-    plog("NE pid=%d: module not found (try /mods)", h->pid);
+    /* the wd driver calls here every tick until the module loads */
+    if (!logged_mod) {
+      logged_mod = true;
+      plog("NE pid=%d: module not found (try /mods)", h->pid);
+    }
     return false;
   }
-  intptr_t mb = kernel_dynlib_mapbase_addr(h->pid, hk);
+  logged_mod = false;
+  intptr_t mb = ti_sdk_dynlib_mapbase_addr(h->pid, hk);
   if (mb <= 0) {
     plog("NE pid=%d: mapbase lookup failed errno=%d", h->pid, errno);
     return false;
   }
   uint64_t base = (uint64_t)mb;
-  static const uint8_t seam_orig[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57};
+  /* tramp/body live in the NE RX tail (the in-image layout,
+   * NE_CAVE_T / +0x40) - wire the seam+cave page and the slot page
+   * BEFORE any byte is written (kstuff remote mlock, the
+   * ShadowMountPlus pattern); the wire also faults the pages in */
+  if (!host_wire_locked(h, base + NE_SEAM, 6, "ne seam") ||
+      !host_wire_locked(h, base + NE_CAVE_T, 0x80, "ne caves") ||
+      !host_wire_locked(h, base + NE_SLOTS, NE_SLOTS_LEN, "ne slots"))
+    return false;
+  /* per-host rebase: a different host/mapbase invalidates the rebased
+   * images (the wd would "restore" stale bytes into the new mapbase) */
+  if (g_ne_cave_base != base + NE_CAVE_T)
+    g_ne_cur_ok = false;
+  logged_range = false;
+  if (!g_ne_cur_ok) {
+    g_ne_cave_base = base + NE_CAVE_T;
+    bool okfx = ne_fix_array(ne_tramp, sizeof(ne_tramp), k_ne_tramp_fx,
+                             sizeof(k_ne_tramp_fx) / sizeof(k_ne_tramp_fx[0]),
+                             g_ne_cave_base, base, g_ne_tramp_cur);
+    if (okfx)
+      okfx = ne_fix_array(ne_body, sizeof(ne_body), k_ne_body_fx,
+                          sizeof(k_ne_body_fx) / sizeof(k_ne_body_fx[0]),
+                          g_ne_cave_base + 0x40, base, g_ne_body_cur);
+    if (!okfx) {
+      if (!logged_range) {
+        logged_range = true;
+        plogf("NE pid=%d: disp32 out of int32 range (caves 0x%012llx vs NE "
+              "0x%012llx) - not armed",
+              h->pid, (unsigned long long)g_ne_cave_base,
+              (unsigned long long)base);
+      }
+      return false;
+    }
+    g_ne_cur_ok = true;
+  }
+  uint64_t cave_t = g_ne_cave_base;        /* trampoline */
+  uint64_t cave_2 = g_ne_cave_base + 0x40; /* body       */
+  /* stock prologue at the file-scope k_ne_seam_stock (the wd
+   * rehook/adopt checks need the same bytes) */
   static const uint8_t call_orig[5] = {0xE8, 0x78, 0x78, 0x00, 0x00};
-  /* the E9 is computed at runtime: both ends are module-relative, so the
-   * displacement is the same on every host (0x5FB40 - (0x5e1e0 + 5) =
-   * 0x195b) - a static array would go stale if the cave ever moved */
+  /* the E9 is computed at runtime: the cave base differs per host, so
+   * the displacement spans the NE mapbase and its RX tail */
   uint8_t seam_jmp[5];
   {
-    int32_t sj = (int32_t)(NE_CAVE_T - (NE_SEAM + 5));
+    int32_t sj = (int32_t)((int64_t)cave_t - (int64_t)(base + NE_SEAM + 5));
     seam_jmp[0] = 0xE9;
     memcpy(seam_jmp + 1, &sj, 4);
   }
@@ -7496,20 +8140,25 @@ static bool ne_install(struct mono_host *h) {
     return false;
   }
   bool adopted = false;
-  if (memcmp(seam, seam_orig, sizeof(seam)) != 0) {
+  if (memcmp(seam, k_ne_seam_stock, sizeof(k_ne_seam_stock)) != 0) {
     /* not the stock prologue: is it OUR OWN previous E9 (payload was
-     * redeployed without a ShellUI restart)?  Accept both the fresh
-     * RX-tail target and the retired RW-page target (0x94700) a legacy
-     * pre-RX-tail run left behind.  Either way: restore the stock
-     * prologue first (no new cave entries while the caves are written;
-     * in-flight threads inside the retired RW cave read the slot block
-     * - zeroed below - and return through 0x5e1e6 harmlessly), then
-     * re-arm at the RX tail. */
+     * redeployed without a ShellUI restart)?  Accept the fresh RX-tail
+     * target, a previous engine's home at the fixed hint (cave-home
+     * heal), and the retired targets (RX tail 0x5FB40 = this run's, RW
+     * page 0x94700).  Either way: restore the stock prologue first (no
+     * new cave entries while the caves are written; in-flight threads
+     * inside a retired cave still read the slot block - NOT zeroed on
+     * adopt - and return through 0x5e1e6 harmlessly), then re-arm at
+     * the RX tail. */
     if (seam[0] == 0xE9) {
       int32_t rel;
       memcpy(&rel, seam + 1, 4);
       uint64_t tgt = (uint64_t)((int64_t)(base + NE_SEAM + 5) + rel);
-      if (tgt == base + NE_CAVE_T || tgt == base + NE_CAVE_T_LEGACY)
+      /* heal any E9 into the hint range (a relocated previous
+       * home may sit anywhere inside it) */
+      if (tgt == cave_t || tgt == base + NE_CAVE_T ||
+          (tgt >= CAVE_HOME_HINT && tgt < CAVE_HOME_HINT + CAVE_HOME_LEN) ||
+          tgt == base + NE_CAVE_T_LEGACY)
         adopted = true;
     }
     if (!adopted) {
@@ -7520,16 +8169,17 @@ static bool ne_install(struct mono_host *h) {
       return false;
     }
     if (memcmp(seam_jmp, seam, sizeof(seam_jmp)) != 0) {
-      /* a legacy RW-page seam (or a stale one): stop new entries while
-       * the caves are moved; if the seam already points at the RX tail
-       * this rewrite is a no-op byte-wise */
-      memcpy(seam, seam_orig, sizeof(seam_orig));
+      /* a retired/stale seam: stop new entries while the caves are
+       * moved; if the seam already points at this run's caves the
+       * rewrite is a no-op byte-wise */
+      memcpy(seam, k_ne_seam_stock, sizeof(k_ne_seam_stock));
       if (proc_write_dmap(h->pid, base + NE_SEAM, seam, sizeof(seam)) != 0) {
         plog("NE pid=%d: adopt seam restore failed", h->pid);
         return false;
       }
+      plog("NE pid=%d: adopting seam left by a previous payload run "
+           "(restored stock first)", h->pid);
     }
-    plog("NE pid=%d: adopting seam left by a previous payload run", h->pid);
   }
   /* the call site is module code we never patch - verify it on EVERY
    * install (fresh or adopt): a different NE build must never get a
@@ -7540,33 +8190,21 @@ static bool ne_install(struct mono_host *h) {
          callb[2], callb[3], callb[4]);
     return false;
   }
-  /* RX-tail layout guard: the cave areas must read all-zero (fresh
-   * module - the .text tail is linker padding) or already match our own
-   * bytes (re-arm on a live host) */
-  if (!rx_area_ok(h, base + NE_CAVE_T, ne_tramp, sizeof(ne_tramp), "NE") ||
-      !rx_area_ok(h, base + NE_CAVE_2, ne_body, sizeof(ne_body), "NE"))
-    return false;
-  /* 2026-11-22: no kernel_mprotect anymore - the cave CODE lives in the
-   * .text RX tail (already executable; entry prot R|X survives mapping
-   * rebuilds, the old RW-page X lived only in the leaf PTE and was lost
-   * on every rebuild).  The slot block stays in the RW padding where
-   * dmap writes do not care about protections.  Arm-time baseline so
-   * any future lost-X on the RX page is provable. */
-  {
-    uint64_t pa, plen, pte;
-    if (proc_getpte(h->pid, (uintptr_t)(base + NE_CODE_PAGE), &pa, &plen,
-                    &pte) == 0)
-      plogf("NE pid=%d: RX leaf pte=%016" PRIx64 " NX=%d RW=%d PS=%d", h->pid,
-            pte, (int)((pte & PROC_PG_NX) != 0),
-            (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0));
-    else
-      plogf("NE pid=%d: RX leaf pte probe failed (page not resident)",
-            h->pid);
-  }
-  if (proc_write_dmap(h->pid, base + NE_CAVE_T, ne_tramp, sizeof(ne_tramp)) !=
-          0 ||
-      proc_write_dmap(h->pid, base + NE_CAVE_2, ne_body, sizeof(ne_body)) !=
-          0) {
+  /* publish the map/pid BEFORE staging - every failure below
+   * this line leaves real staged state behind (caves written), which
+   * the wd tramp/body watches (keyed on g_ne_map / g_ne_pid /
+   * g_ne_cave_base) are meant to protect.  Every failure ABOVE left no
+   * state, so the watches can never "restore" our bytes into a foreign
+   * module. */
+  g_ne_map = base;
+  g_ne_pid = h->pid;
+  /* the caves are in the NE RX tail (in-image, wired above) - no
+   * rx_area guard, no arm-time PTE baseline, no dirty-pin (the leaf X
+   * comes from the page's own RX entry; the wire only pins it) */
+  if (proc_write_dmap(h->pid, cave_t, g_ne_tramp_cur,
+                      sizeof(g_ne_tramp_cur)) != 0 ||
+      proc_write_dmap(h->pid, cave_2, g_ne_body_cur,
+                      sizeof(g_ne_body_cur)) != 0) {
     plog("NE pid=%d: cave write failed", h->pid);
     return false;
   }
@@ -7584,7 +8222,7 @@ static bool ne_install(struct mono_host *h) {
   }
   /* ALWAYS write + verify the seam E9 (on adopt the prologue was just
    * restored above; the displacement is runtime-computed, so a fresh
-   * install and a legacy re-arm take the same path) */
+   * install and a retired re-arm take the same path) */
   if (proc_write_dmap(h->pid, base + NE_SEAM, seam_jmp, sizeof(seam_jmp)) !=
       0) {
     plog("NE pid=%d: seam E9 write failed", h->pid);
@@ -7598,13 +8236,14 @@ static bool ne_install(struct mono_host *h) {
       return false;
     }
   }
+  memcpy(g_ne_seam_ref, seam_jmp, sizeof(g_ne_seam_ref)); /* wd reference */
   g_ne_installed = true;
   g_ne_pid = h->pid;
   g_ne_map = base;
   g_ne_run25 = g_ne_run13 = 0;
   g_ne_probe_logged = false;
-  plog("NE pid=%d: seam armed base=0x%012llx RX cave 0x%012llx (%s)", h->pid,
-       (unsigned long long)base, (unsigned long long)(base + NE_CAVE_T),
+  plog("NE pid=%d: seam armed base=0x%012llx RX-tail caves 0x%012llx (%s)",
+       h->pid, (unsigned long long)base, (unsigned long long)cave_t,
        adopted ? "adopted" : "fresh");
   return true;
 }
@@ -7613,7 +8252,7 @@ static bool ne_install(struct mono_host *h) {
  * the dmap write path as soon as cave2 reports a hit */
 static void ne_poll_tick(void) {
   if (!g_ne_installed || !patches_allowed())
-    return; /* 0.5.2: writes held until the primary-init marker; the run
+    return; /* writes held until the primary-init marker; the run
              * counters stay behind, so a hit reported while held is
              * patched on the first tick after arming */
   uint8_t s[NE_SLOTS_LEN];
@@ -7640,7 +8279,7 @@ static void ne_poll_tick(void) {
     uint8_t b = 0;
     /* the slots live in host memory that outlives the cave's own sanity:
      * after a host death the page may hold garbage - gate the patch on a
-     * plausible user VA before touching anything (audit 2026-11-14) */
+     * plausible user VA before touching anything (audit)            */
     if (h25 > 0x1000 && h25 < 0x0000800000000000ULL &&
         proc_read_dmap(g_ne_pid, h25 + 6, &b, 1) == 0 && b == 0xAD) {
       const uint8_t nb = 0x06;
@@ -7707,11 +8346,11 @@ static void cmd_mods_http(int fd) {
   for (size_t i = 0;
        i < sizeof(names) / sizeof(names[0]) && o < sizeof(out) - 300; i++) {
     uint32_t hk = 0;
-    if (kernel_dynlib_handle(pid, names[i], &hk) != 0 || hk == 0) {
+    if (ti_sdk_dynlib_handle(pid, names[i], &hk) != 0 || hk == 0) {
       o += (size_t)snprintf(out + o, sizeof(out) - o, "  miss %s\n", names[i]);
       continue;
     }
-    intptr_t mb = kernel_dynlib_mapbase_addr(pid, hk);
+    intptr_t mb = ti_sdk_dynlib_mapbase_addr(pid, hk);
     o += (size_t)snprintf(out + o, sizeof(out) - o,
                           "  hk=0x%04x mapbase=0x%012llx %s\n", hk,
                           (unsigned long long)(mb > 0 ? (uint64_t)mb : 0),
@@ -7749,7 +8388,14 @@ static void cmd_rnarm_http(int fd) {
   }
   pthread_mutex_lock(&g_hosts_mtx); /* kernel memops are not thread-safe */
   struct mono_host *h = pick_host_for_diag();
-  bool ok = h ? rn_install(h, klass) : false;
+  /* a post-teardown host has no TA base yet (the wd loop is
+   * waiting for the reload) - arming now would write the cave into a
+   * fresh RN module while the EXP/FAKEP slots target VA ~0 */
+  bool ok = h && h->map_ta ? rn_install(h, klass) : false;
+  if (h && !h->map_ta)
+    plogf("rnarm pid=%d: TA base not resolved yet (post-teardown) - retry "
+          "in a few seconds",
+          h->pid);
   if (ok)
     g_rn_want = true;
   pthread_mutex_unlock(&g_hosts_mtx);
@@ -7768,7 +8414,7 @@ static void cmd_rnunarm_http(int fd) {
                : "RNUNARM: restore failed (see report)\n");
 }
 
-/* /ur - live cache dump for the browser (v5-b2).  Text page, one line per
+/* /ur - live cache dump for the browser.  Text page, one line per
  * item; classification comes from key segment #1 (T2/UR/..., T1/SC/...):
  *   UR  UserRecord        all 8 fields, per-record T1/T2 tag
  *   SR  TitleRecord       per-title counters + running sum == REAL globals
@@ -8191,7 +8837,7 @@ static void cmd_cache_http(int fd) {
 }
 
 /* ---- /ccdump: full runtime snapshot for the before/after diff -------
- * The over-Apply crash workflow (2026-11-18): S1 = dump right after the
+ * The over-Apply crash workflow: S1 = dump right after the
  * payload is armed (records born fake), the operator applies the value
  * patches, S2 = second dump; the byte diff of S1/S2 shows what the
  * over-write actually changed (and what it should have changed but
@@ -8236,7 +8882,7 @@ static void cc_hexdump_range(pid_t pid, uint64_t base, uint32_t len) {
 #define CC_TA_DUMP_OFF 0xFF000UL /* legacy RW page: data-only after the
                                   * RX migration (blocks, slots, diag)  */
 #define CC_TA_DUMP_LEN 0x1000UL
-#define CC_NE_DUMP_LEN 0x210UL /* NE_CAVE_T tramp 36 + body 485 = 0x209 */
+#define CC_NE_DUMP_LEN 0x210UL /* cave-home NE tramp 36 + body 485 = 0x209 */
 
 static void cmd_ccdump_http(int fd) {
   time_t now = time(NULL);
@@ -8279,22 +8925,22 @@ static void cmd_ccdump_http(int fd) {
           (int)h->mf_ok, (int)h->mf2_ok, (int)h->rn_ok, (int)h->rn2_ok,
           (int)h->rn5_ok, (int)h->sh_ok, (int)h->sh_armed[0],
           (int)h->sh_armed[1]);
-    /* live RX-page PTE (the lost-X verdict check): NX=1 on the RX tail
-     * would mean the next stub/cave fetch SIGSEGVs - the wd should have
-     * re-armed it within a tick, so a persistent NX=1 also means the wd
-     * is losing (2026-11-22: exec code lives on the RX pages now, so
-     * NX=1 there is NOT expected even after a rebuild) */
+    /* live TA .text PTE (the RX tail hosts the mf/mf2 caves; the sh
+     * stubs live on the GetOrCreate body pages):
+     * NX=1 on a text page would
+     * be abnormal (the entry prot R|X should survive rebuilds), and the
+     * rn-rw probe covers the legacy /rnarm cave page */
     {
       uint64_t pa, plen, pte;
       if (proc_getpte(h->pid, (uintptr_t)(h->map_ta + TA_RX_CODE_PAGE),
                       &pa, &plen, &pte) == 0)
-        plogf("  ta-rx page pte=%016" PRIx64 " NX=%d RW=%d PS=%d "
+        plogf("  ta-text page pte=%016" PRIx64 " NX=%d RW=%d PS=%d "
               "wd_x=[%u %u %u] wd_b=%u",
               pte, (int)((pte & PROC_PG_NX) != 0),
               (int)((pte & PROC_PG_RW) != 0), (int)((pte & PROC_PG_PS) != 0),
               h->wd_x_run[0], h->wd_x_run[1], h->wd_x_run[2], h->wd_b_run);
       else
-        plog("  ta-rx page pte: probe failed (page not resident)");
+        plog("  ta-text page pte: probe failed (page not resident)");
       if (h->rn_ok &&
           proc_getpte(h->pid,
                       (uintptr_t)(h->map_ta + (MERGE_CAVE_OFF & ~0xFFFUL)),
@@ -8391,9 +9037,9 @@ static void cmd_ccdump_http(int fd) {
           "migration:");
     cc_hexdump_range(h->pid, h->map_ta + CC_TA_DUMP_OFF, CC_TA_DUMP_LEN);
     if (g_ne_installed && g_ne_pid == h->pid && g_ne_map) {
-      plogf("  NE RX cave code (ne=0x%012" PRIx64 " +0x5FB40, 0x210):",
-            g_ne_map);
-      cc_hexdump_range(h->pid, g_ne_map + NE_CAVE_T, CC_NE_DUMP_LEN);
+      plogf("  NE cave home code (home 0x%012" PRIx64 ", tramp+body 0x210):",
+            g_ne_cave_base);
+      cc_hexdump_range(h->pid, g_ne_cave_base, CC_NE_DUMP_LEN);
       plogf("  NE slots (ne+0x%05x, 0x%x):", NE_SLOTS, NE_SLOTS_LEN);
       cc_hexdump_range(h->pid, g_ne_map + NE_SLOTS, NE_SLOTS_LEN);
     }
@@ -8434,7 +9080,7 @@ static void cmd_calc_http(int fd, const char *req) {
     g_cf.auto_calc = true;
     g_cf.on[CF_SLOT_PT] = g_cf.on[CF_SLOT_GD] = true;
     g_cf.on[CF_SLOT_SV] = g_cf.on[CF_SLOT_BR] = true;
-    /* v0.4.9: freshly enforced slots must not carry a stale revert */
+    /* freshly enforced slots must not carry a stale revert         */
     g_cf.revert[CF_SLOT_PT] = g_cf.revert[CF_SLOT_GD] = false;
     g_cf.revert[CF_SLOT_SV] = g_cf.revert[CF_SLOT_BR] = false;
     g_cf.val[CF_SLOT_PT] = (int32_t)c[0];
@@ -8458,7 +9104,7 @@ static void cmd_calc_http(int fd, const char *req) {
     g_cf.auto_calc = false;
     g_cf.on[CF_SLOT_LEVEL] = g_cf.on[CF_SLOT_PROG] = true;
     g_cf.on[CF_SLOT_TIER] = true;
-    /* v0.4.9: freshly enforced slots must not carry a stale revert */
+    /* freshly enforced slots must not carry a stale revert         */
     g_cf.revert[CF_SLOT_LEVEL] = g_cf.revert[CF_SLOT_PROG] = false;
     g_cf.revert[CF_SLOT_TIER] = false;
     g_cf.val[CF_SLOT_LEVEL] = lvl;
@@ -8549,7 +9195,7 @@ static void cmd_status(void) {
       continue;
     hooked_n++;
     if (!h->blob_va) {
-      /* v5-b cachefake host: no ctl block - show the cache chain */
+      /* cachefake host: no ctl block - show the cache chain      */
       plogf("  cf: chain mgr=0x%012" PRIx64 " cache=0x%012" PRIx64
             " sent=0x%012" PRIx64 " ok=%d",
             h->cf_mgr, h->cf_cache, h->cf_sent, h->cf_chain_ok ? 1 : 0);
@@ -8616,7 +9262,7 @@ static void cmd_status(void) {
     } else {
       plog("  tick: not installed");
     }
-    /* v4 thread state (fields live past the log ring) */
+    /* worker thread state (fields live past the log ring) */
     {
       uint32_t thr[2];
       if (ctl_read(h, CTL_THR_CMD, thr, sizeof(thr)) == 0)
@@ -8848,6 +9494,64 @@ static void http_serve_one(int fd) {
     }
     return;
   }
+  /* kill-switches (bisect ladder for the crash classes)       */
+  if (strstr(req, "GET /hooks")) {
+    long v = -1;
+    if (parse_int_after(req, "v=", &v) == 0 && (v == 0 || v == 1)) {
+      g_hooks_want = (v != 0);
+      config_save();
+      char b[256];
+      snprintf(b, sizeof(b),
+               "OK hooks=%d\n"
+               "  0 = pure observer: no NEW installs/caves/slot-hooks/ISA\n"
+               "  stubs; ALREADY-ARMED hooks stay live - run /restore to\n"
+               "  disarm them. Takes effect after an engine restart when\n"
+               "  set through config.json.\n",
+               (int)g_hooks_want);
+      reply(fd, b);
+    } else {
+      reply(fd, "usage: /hooks?v=0|1 (0 = observe only)\n");
+    }
+    return;
+  }
+  if (strstr(req, "GET /wire")) {
+    long v = -1;
+    if (parse_int_after(req, "v=", &v) == 0 && (v == 0 || v == 1)) {
+      g_wire_want = (v != 0);
+      config_save();
+      char b[192];
+      snprintf(b, sizeof(b),
+               "OK wire=%d\n"
+               "  0 = patches still apply, but the kstuff remote mlock is\n"
+               "  skipped (legacy residency behavior; bisect step).\n",
+               (int)g_wire_want);
+      reply(fd, b);
+    } else {
+      reply(fd, "usage: /wire?v=0|1 (0 = skip the kstuff mlock)\n");
+    }
+    return;
+  }
+  if (strstr(req, "GET /sh")) {
+    long v = -1;
+    if (parse_int_after(req, "v=", &v) == 0 && (v == 0 || v == 1)) {
+      g_sh_want = (v != 0);
+      config_save();
+      char b[512];
+      snprintf(b, sizeof(b),
+               "OK sh=%d\n"
+               "  1 = arm the UR/TR entry detour + pad stub (diagnostic\n"
+               "  counters ONLY; the fake values live in mf/mf2/cf/rn).\n"
+               "  0 = parked (default): armed hosts are healed to stock\n"
+               "  on the next pass - the pad page carries NO engine bytes.\n"
+               "  Death trio #18/#20/#21: the pad kills ShellUI even when\n"
+               "  wired, so it stays parked unless explicitly re-armed.\n",
+               (int)g_sh_want);
+      reply(fd, b);
+    } else {
+      reply(fd, "usage: /sh?v=0|1 (0 = park the pad detour - default)\n");
+    }
+    return;
+  }
   if (strstr(req, "GET /real")) {
     long slot = -1;
     if (parse_int_after(req, "slot=", &slot) == 0) {
@@ -9006,7 +9710,7 @@ static void *http_thread(void *arg) {
   plog("http: serving on :%d (GET /quit stops)", port);
   /* no lifetime cap: a 12h timeout used to kill the control server while
    * the engine kept running, leaving /quit and all diagnostics dead
-   * (audit 2026-11-14).  /quit is the only stop switch. */
+   * (audit).  /quit is the only stop switch.            */
   while (g_http_run) {
     fd_set fds;
     struct timeval tv = {1, 0};
@@ -9030,29 +9734,41 @@ static void *http_thread(void *arg) {
 /* ------------------------------------------------------------------ */
 /* main                                                                 */
 
-/* Zombie/stale-host detection.  For a dead proc the mdbg read memop can
- * return success without copying anything (the caller's buffer keeps its
- * old stack content), while the dmap page-walk over a stale vmspace
- * resolves to reused physical pages.  A live process returns identical
- * bytes on both paths - module headers never change at runtime. */
+/* Zombie/stale-host detection.  Dmap-only (the mdbg leg is
+ * gone - foreign read memops borrow a host thread and can kill it, see
+ * the proxied-exception verdict).  For a dead proc the PTE gate fails
+ * (vmspace == 0) and the dmap walk over a stale vmspace resolves to
+ * reused physical pages that read as all-zero or all-0xFF (the live
+ * map_mono content is text: int3 padding + code). */
 static bool host_sane(const struct mono_host *h) {
-  uint8_t a[32], b[32];
-  /* 2026-11-15: a VA the target does not have mapped right now must
-   * never reach a memop - the kernel proxies foreign mdbg reads into a
-   * thread of the target process and a fault there kills that thread
-   * (ShellUI "proxied exception" crash).  A zombie/stale host fails the
-   * PTE gate before the mdbg leg runs. */
+  uint8_t b[32];
+  /* The mdbg leg is GONE.  A foreign read memop is proxied
+   * into a thread of the target process; on a faulting page (unmapped
+   * stale VA, or a not-yet-resident file page) the borrow answers with
+   * the "proxied exception" SIGSEGV (23 captured crashes, one
+   * signature).  The PTE gate plus the dmap walk reject every case the
+   * mdbg leg used to catch: zombies fail proc_getpaddr (vmspace == 0),
+   * stale VAs fail the page-table walk. */
   {
     uint64_t pa, plen;
     if (proc_getpaddr(h->pid, (uintptr_t)h->map_mono, &pa, &plen) != 0 ||
-        plen < sizeof(a))
+        plen < sizeof(b))
       return false;
   }
-  if (proc_read_mdbg(h->pid, (uintptr_t)h->map_mono, a, sizeof(a)) != 0)
-    return false;
   if (proc_read_dmap(h->pid, (uintptr_t)h->map_mono, b, sizeof(b)) != 0)
     return false;
-  return memcmp(a, b, sizeof(a)) == 0;
+  /* plausibility: map_mono points at the START OF TEXT, not an ELF
+   * header - live /dmem proof (first 16 bytes are int3
+   * padding, then `55 48 89 e5` code); the earlier ELF-magic check was
+   * wrong and blocked every live host.  A reused physical page behind
+   * a stale vmspace is almost always all-zero or all-0xFF - reject
+   * both, accept any code-like content. */
+  int nz = 0, nff = 0;
+  for (size_t i = 0; i < sizeof(b); i++) {
+    nz += (b[i] != 0);
+    nff += (b[i] == 0xff);
+  }
+  return nz >= 8 && nff != (int)sizeof(b);
 }
 
 static void try_installs_locked(void) {
@@ -9067,11 +9783,13 @@ static void try_installs_locked(void) {
       continue;
     if (h->attempts >= MAX_INSTALL_ATTEMPTS)
       continue;
+    if (!g_hooks_want)
+      continue; /* kill-switch "hooks": no new installs (pure observer) */
     if (!host_sane(h)) {
       /* do NOT burn an install attempt and NEVER write into a stale
        * vmspace: its page tables resolve to reused physical pages, so a
        * blob/E9 write lands in arbitrary memory of some other process */
-      plog("host pid=%d not sane (mdbg!=dmap read) - zombie/stale, skip",
+      plog("host pid=%d not sane (PTE gate/dmap) - zombie/stale, skip",
            h->pid);
       continue;
     }
@@ -9108,13 +9826,13 @@ static bool any_installed_locked(void) {
  * last heartbeat, refreshed by the ticker every ~20 s.  A bare
  * kill(pid,0) is NOT enough: the pidfile survives a console reboot in
  * /data and the old pid gets reused by a transient loader process, so
- * the auto payload backed off forever (2026-11-13 lesson: pre-reboot
+ * the auto payload backed off forever (lesson: pre-reboot
  * pid 103 was held by a loader-chain process after the reboot).  The
  * claim is stale - and reclaimed - when the pid is dead, when the
  * heartbeat is too old (engine died / pid reused) or when the
  * timestamp lies in the future (reboot: CLOCK_MONOTONIC restarts).
  *
- * Second 2026-11-13 lesson: the "heartbeat in the future" check only
+ * Second lesson: the "heartbeat in the future" check only
  * saves us while the NEW uptime is below the stale heartbeat value -
  * with the stale pidfile "107 791" and the rebooted console holding
  * pid 107 = ScePfs past uptime 791s the guard ABORTed on a live
@@ -9122,7 +9840,7 @@ static bool any_installed_locked(void) {
  * pid must also ANSWER on the engine control ports (5917/5918): a real
  * engine always listens there, ScePfs never does.
  *
- * 2026-11-16: a live claim no longer makes the second starter abort.
+ * Today: a live claim no longer makes the second starter abort.
  * Instead the starter takes over: it SIGKILLs the current owner, waits
  * for the control ports to close, clears the pidfile and runs as the
  * only engine.  The dead engine never restores (fake values stay in
@@ -9222,7 +9940,7 @@ static int engine_already_running(long *out_pid) {
   return 0;
 }
 
-/* ---- coexistence: auto/full ownership handover (2026-11-17) ---------- */
+/* ---- coexistence: auto/full ownership handover ----------------------- */
 /* The AUTO engine (trophy-info-auto.elf, variant 1) always owns the
  * host patches.  The full engine polls the auto claim every ~1-2 s:
  * while a live auto engine holds /data/TrophyInfo/engine-auto.pid this
@@ -9311,13 +10029,13 @@ static int full_engine_claim_alive(void) {
  * (KEKCALL_CHECK, rdi=rsi=rdx=0).  When kstuff's kernel patch is installed
  * the syscall is intercepted and returns 0; without it the number is
  * invalid and the call errors out.  The probe is copied verbatim from
- * ShadowMountPlus sm_kstuff.c (2026-11-16 branch) and every patching
+ * ShadowMountPlus sm_kstuff.c and every patching
  * activity of this engine (initial scan/arm, cachefake ticker, JWFAST +
  * JWPOLL writers) starts only after kstuff is loaded, so kstuff's one-shot
  * ShellUI trophy patch always gets the head start its autoload slot
  * implies.  Poll every 2s, abort on engine stop (GET /quit) exactly like
- * SM's should_stop_requested() path - no timeout, SM waits indefinitely. */
-#define KSTUFF_KEKCALL_CHECK 0xffffffff00000027ull
+ * SM's should_stop_requested() path - no timeout, SM waits indefinitely.
+ * The KEKCALL constants themselves live in procio.h (single definition). */
 #define KSTUFF_READY_POLL_US (2u * 1000000u)
 
 static __attribute__((unused)) bool kstuff_is_loaded(void) {
@@ -9371,10 +10089,10 @@ void *ti_fake_engine_thread(void *arg) {
   }
 
   plog("trophy-info fake engine start: pid=%ld fw=0x%x", (long)getpid(),
-       (unsigned)kernel_get_fw_version());
+       (unsigned)ti_sdk_get_fw_version());
   long other = 0;
   if (engine_already_running(&other)) {
-    /* Takeover (2026-11-16): launching the full payload while the auto
+    /* Takeover: launching the full payload while the auto
      * runner holds the engine used to ABORT here - and when the auto
      * runner later died or ShellUI rebuilt its cache, the profile fell
      * back to the offline real values (zeros: MergeT1T2 never fills
@@ -9408,7 +10126,7 @@ void *ti_fake_engine_thread(void *arg) {
     engine_pidfile_touch(); /* claim for us (heartbeat refreshed by ticker) */
     plog("takeover: previous engine stopped - claiming %s", g_pidfile_path);
   }
-  /* Coexistence (2026-11-17): a live AUTO engine owns the host - this
+  /* Coexistence: a live AUTO engine owns the host - this
    * full engine does NOT fight it for the caves, it demotes to forward
    * mode right away (the main loop keeps polling; promote happens when
    * the auto engine dies).  The auto build never demotes. */
@@ -9425,9 +10143,9 @@ void *ti_fake_engine_thread(void *arg) {
   }
   config_load(); /* saved profile settings (LOG_DIR/config.json) */
   real_load();   /* persisted real profile (LOG_DIR/real.json) */
-  /* (1.0.4) the "earlyfake" bypass used to live right here: it forced
+  /* the "earlyfake" bypass used to live right here: it forced
    * g_init_seen so the patchers armed from second zero.  Retired - the
-   * live test re-confirmed the 0.5.2 lesson (arming the writers before
+   * live test re-confirmed the lesson (arming the writers before
    * the first clean initialization broke EVERY trophy open for the whole
    * ShellUI session).  The ordering that flag was chasing is already the
    * SH slot-hook's contract: GetOrCreate runs to completion first (the
@@ -9437,25 +10155,62 @@ void *ti_fake_engine_thread(void *arg) {
    * needed or wanted. */
   notify("TrophyInfo: fake engine starting");
 
+  /* Bug A one-deployment diagnostics: probe the kstuff
+   * gateway under ALL THREE cred states so the log alone answers
+   * "why did the hooks stay OFF":
+   *   1. raw probe under the loader-granted cred,
+   *   2. gated probe under the SMP-proven authid (the Bug A test),
+   *   3. raw probe after elevate() (does the elevated cred pass?).
+   * Capture the pre-elevation caps first (logged; the gate keeps the
+   * CURRENT caps - see the gate block comment). */
   uint64_t saved_authid = 0;
-  if (!elevate(&saved_authid)) {
-    notify("TrophyInfo: fake elevation FAILED");
-    plog("ABORT: no elevation");
-    engine_pidfile_clear();
-    return NULL;
+  {
+    uint64_t start_authid = ti_sdk_get_ucred_authid(getpid());
+    plog("engine start: authid 0x%016" PRIx64, start_authid);
+    g_gate_caps_ok =
+        ti_sdk_get_ucred_caps(getpid(), g_gate_caps) == 0;
+    if (g_gate_caps_ok) {
+      plog("engine start: caps %02x%02x%02x%02x%02x%02x%02x%02x"
+           "%02x%02x%02x%02x%02x%02x%02x%02x",
+           g_gate_caps[0], g_gate_caps[1], g_gate_caps[2], g_gate_caps[3],
+           g_gate_caps[4], g_gate_caps[5], g_gate_caps[6], g_gate_caps[7],
+           g_gate_caps[8], g_gate_caps[9], g_gate_caps[10], g_gate_caps[11],
+           g_gate_caps[12], g_gate_caps[13], g_gate_caps[14],
+           g_gate_caps[15]);
+    } else {
+      plog("engine start: caps capture FAILED");
+    }
+    errno = 0;
+    int pre_rc = kstuff_probe();
+    plog("engine start: raw kstuff probe (loader cred): %s",
+         pre_rc == 0 ? "PASS" : "fail");
+    int gate_rc = kstuff_gate_probe();
+    plog("engine start: gated kstuff probe (authid 0x%016llx): %s",
+         (unsigned long long)KSTUFF_GATE_AUTHID,
+         gate_rc == 0 ? "PASS" : "fail");
+    if (!elevate(&saved_authid)) {
+      notify("TrophyInfo: fake elevation FAILED");
+      plog("ABORT: no elevation");
+      engine_pidfile_clear();
+      return NULL;
+    }
+    errno = 0;
+    int post_rc = kstuff_probe();
+    plog("engine start: raw kstuff probe (elevated cred): %s",
+         post_rc == 0 ? "PASS" : "fail");
   }
   if (mdbg_self_test() != 0) {
     notify("TrophyInfo: mdbg unavailable");
     plog("ABORT: mdbg self-test failed");
-    kernel_set_ucred_authid(getpid(), saved_authid);
+    ti_sdk_set_ucred_authid(getpid(), saved_authid);
     engine_pidfile_clear();
     return NULL;
   }
   if (load_worker_blob() != 0) {
-    /* v5-b: the blob is only needed by the legacy thread mode - the
+    /* the blob is only needed by the legacy thread mode - the
      * cachefake ticker works entirely from outside */
     plog("WARNING: worker blob not usable - continuing WITHOUT it "
-         "(v5-b cachefake mode needs none)");
+         "(the cachefake mode needs none)");
   }
 
   pthread_t srv;
@@ -9466,21 +10221,21 @@ void *ti_fake_engine_thread(void *arg) {
   /* ShadowMountPlus-style gate: no patcher thread starts and no scan/arm
    * happens until kstuff answers its KEKCALL_CHECK readiness probe.  The
    * http thread is already up, so GET /quit can still abort the wait.
-   * 0.7 test: the gate is disabled - patchers start at once (kstuff was
+   * the gate is disabled - patchers start at once (kstuff was
    * ready at +8s on the last live run, i.e. the wait cost 8 of the 20s
    * to the first patch).  The probe stays compiled in; restore the
    * wait_for_kstuff_ready() call to re-enable.  Risk: kstuff's one-shot
    * ShellUI trophy patch loses its head start - if the patchers race,
    * kstuff's stub may not land first. */
-  plog("kstuff wait disabled (0.7 test) - patchers start immediately");
+  plog("kstuff wait disabled - patchers start immediately");
   /* wait_for_kstuff_ready(); */
 
-  /* 0.5.2: no timer anymore.  Every automatic patcher stays held until
+  /* no timer anymore.  Every automatic patcher stays held until
    * the primary-init marker - the cf ticker's read-only probe sees a
    * non-empty ObjectCache, i.e. the trophy app completed its first clean
    * initialization - or a manual GET /rescan.  kstuff's own stub is left
    * alone: kstuff alone on boot works, and stripping its stub made every
-   * open land on the offline error screen (0.5.1 run A). */
+   * open land on the offline error screen (verified in an A/B run). */
   plog("hold: automatic patchers wait for the primary-init marker "
        "(non-empty ObjectCache; GET /rescan forces)");
 
@@ -9489,7 +10244,7 @@ void *ti_fake_engine_thread(void *arg) {
   if (!have_tail)
     plog("WARNING: tail thread failed (worker log won't drain)");
 
-  /* v5-b cachefake ticker (no join: daemon-style, dies with the payload) */
+  /* cachefake ticker (no join: daemon-style, dies with the payload)      */
   pthread_t cft;
   bool have_cft = (pthread_create(&cft, NULL, cf_thread, NULL) == 0);
   if (!have_cft)
@@ -9534,7 +10289,7 @@ void *ti_fake_engine_thread(void *arg) {
       pthread_mutex_lock(&g_hosts_mtx);
       scan_pass_locked();
       if (patches_allowed())
-        try_installs_locked(); /* 0.5.2: held until the primary-init marker
+        try_installs_locked(); /* held until the primary-init marker
                                 * (scanning stays on - the marker probe in
                                 * the cf ticker needs the discovered host) */
       bool any = any_installed_locked();
@@ -9546,12 +10301,12 @@ void *ti_fake_engine_thread(void *arg) {
       }
       if (any)
         g_scan_end = 0; /* stop scanning, enter control mode */
-      /* v0.7.1: sleep in 1 s slices so an install performed by the cf
+      /* sleep in 1 s slices so an install performed by the cf
        * ticker (the marker tick) is reported ("fake active" notify)
        * without waiting the full poll period - the ticker arms the host
        * the moment the init marker is raised, the old flat sleep could
        * stall the report by up to SCAN_POLL_SEC (marker +11 s, armed
-       * +21 s on the 2026-11-17 log) */
+       * +21 s in the observed log)   */
       for (int s = 0; s < SCAN_POLL_SEC; s++) {
         sleep(1);
         if (!g_auto_variant && g_fwd_mode)
@@ -9577,7 +10332,7 @@ void *ti_fake_engine_thread(void *arg) {
     pthread_join(srv, NULL);
   if (have_tail)
     pthread_join(tail, NULL);
-  kernel_set_ucred_authid(getpid(), saved_authid);
+  ti_sdk_set_ucred_authid(getpid(), saved_authid);
   engine_pidfile_clear();
   plog("fake engine exit (hooks stay installed in the host)");
   return NULL;
@@ -9665,7 +10420,7 @@ int ti_fake_state_json(char *out, size_t cap) {
   /* snprintf returns the WOULD-BE length, so the running offset must be
    * clamped to cap after EVERY call: once k passes cap, "cap - k"
    * underflows size_t and the next call writes past the buffer
-   * (audit 2026-11-14). */
+   * (audit).            */
 #define TJ_APPEND(...)                                                     \
   do {                                                                     \
     if (k + 1 < cap) {                                                     \

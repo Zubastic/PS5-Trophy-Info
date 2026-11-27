@@ -1,8 +1,8 @@
 /*
  * fake_offsets.h - Sce.Vsh.Np.TrophyAccessor.dll.sprx (FW 11.20)
- * Module-relative offsets for the B2 getter-stub patch (payload v3).
+ * Module-relative offsets for the B2 getter-stub patch.
  *
- * Source of truth: fake_sync_notes.md, "Дополнение (2026-11-09, финал)".
+ * Source of truth: fake_sync_notes.md, "Дополнение (финал)".
  * All RVAs verified offline against the runtime dump (mapbase = 0x83655c000,
  * code-table @va 0x88a6b5000, 2028 in-module slots; verify_getters.py).
  *
@@ -16,6 +16,7 @@
  * Getter body bytes (dword): 55 48 89 e5 8b 47 XX 5d c3   (9 bytes)
  * Setter body bytes (dword): 55 48 89 e5 89 77 XX 5d c3   (9 bytes)
  * cc padding follows every body (>=3 bytes) - a 5-byte E9 patch fits.
+ *
  */
 
 #ifndef FAKE_OFFSETS_H
@@ -64,25 +65,29 @@
  * r15 = T2 record only on the success path; the bool-check jz (0x347E4)
  * enters at 0x34878 and bypasses the seam, so a failed query never
  * copies garbage.  Cave CODE lives in the RX tail of the .text mapping
- * (2026-11-22 rebuild-proof X verdict: executable bytes must sit in
+ * (Rebuild-proof X verdict: executable bytes must sit in
  * already-executable mappings - the vm_map entry prot R|X survives
  * mapping rebuilds, while the arm-time kernel_mprotect X on an RW
  * padding page lives ONLY in the leaf PTE and is lost on every rebuild;
  * the first fetch then faults at cave+0 = both SceShellUI SIGSEGVs).
  * The fake DATA block stays on the RW page (entry prot R|W survives
  * rebuilds by itself); the cave reads it rip-relative (disp32 holds).
- * Value source: the cached T2 UserRecord fields - faked by the v5-b
+ * Value source: the cached T2 UserRecord fields - faked by the
  * cache ticker (slots 0..2).  */
+/* the RX-tail cave/stub offsets below are LIVE again (the in-image
+ * architecture, every hosting page wired at arm time).  Kept as adopt
+ * targets all the same: an older engine build leaves live seams/slots
+ * pointed at them and the installers heal/re-point everything at the
+ * RX tail. */
 #define RVA_UR_LOCALQ_LASTSTORE  0x34873UL /* mov [r12+0x24],eax (5B seam) */
 #define RVA_UR_LOCALQ_MERGE_END  0x34878UL /* box alloc = cave return addr */
-#define MF_CAVE_CODE_OFF         0x75E00UL /* .text tail 0x75CFE..0x76000:
-                                              * merge cave, 165B used       */
-/* RETIRED RW-page cave address (pre-2026-11-22 payloads): kept ONLY so
+#define MF_CAVE_CODE_OFF         0x75E00UL /* RX-tail merge cave (live)   */
+/* RETIRED RW-page cave address (pre-rework payloads): kept ONLY so
  * mf_install can adopt a seam left by an older engine run on a live
  * host (payload updated without a ShellUI restart). */
 #define MERGE_CAVE_OFF           0xFFC00UL
 /* 5 displaced + 3x19 (lvl/prog/tier: load-fake/test/jne/copy/store)
- * + 4x19 (counts: SAME shape - v2 runtime lesson 2026-11-12: the "leave
+ * + 4x19 (counts: SAME shape - runtime lesson: the "leave
  *   the T1+T2 sum" arm summed the T1 record's REF fields whenever the
  *   ticker had not zeroed a fresh T1 stub yet (cache-rebuild race):
  *   +0x18/+0x1c = NULL ref -> pt/gd = 0, +0x20/+0x24 = live string ref
@@ -259,13 +264,12 @@
  * drives both caves. */
 #define RVA_UR1_SEAM             0x3EFEDUL /* mov [rax+24h],ecx (3B)   */
 #define RVA_UR1_RET              0x3EFF3UL /* mov r15,rax done; next   */
-#define UR1_CAVE_CODE_OFF        0x75EB0UL /* RX tail: single-tier cave,
-                                              * 85B (same .text tail as the
-                                              * merge cave)              */
+#define UR1_CAVE_CODE_OFF        0x75EB0UL /* RX-tail single-tier
+                                              * cave (live)                 */
 #define UR1_CAVE_OFF             0xFFD00UL /* RETIRED RW-page cave: kept
                                               * only for legacy-seam adopt
                                               * (plus 0xFFCFF = the stale
-                                              * 1.0.5 off-by-one seam)   */
+                                              * off-by-one seam)         */
 #define UR1_CAVE_LEN             85
 
 /* ---- cave #3: RN GetUserRecord catch hijack ------------------------ */
@@ -292,7 +296,7 @@
  * Empty slot / klass mismatch -> r15=0 -> sub_750(0) returns null
  * (verified null-check @0x771) -> null response, no crash.  Original
  * catch bytes (12): 48 89 45 c8 48 89 45 d8 48 8b 45 88.
- * v2 (2026-11-12): + activation counter (diag) and body sanity (sv/br
+ * Update: + activation counter (diag) and body sanity (sv/br
  * must both be <= 1e6): a dying record passes the klass check on its
  * stale header but carries freelist garbage in its body - the body
  * check neutralizes it to r15=0.  The displaced catch-entry stores
@@ -316,7 +320,7 @@
 #define UR_FAKE_LEN              0x38UL
 
 /* ---- cave #4: RN GetUserRecord SUCCESS splice ---------------------- */
-/* Runtime fact (2026-11-12): with the fake armed the Trophies app still
+/* Runtime fact: with the fake armed the Trophies app still
  * renders "0" - the catch handler @0x2FDA9 is NEVER reached, the native
  * GetUserRecord completes SUCCESSFULLY with a genuine level=0 record
  * (mf/mf2 patch a different TA producer; the ticker only rewrites live
@@ -346,7 +350,7 @@
 #define RN5_ORIG_LEN             14UL    /* displaced prologue bytes       */
 #define RN2_CAVE_OFF             0xFF940UL /* 96B cave, TA RW padding      */
 #define RN2_CAVE_LEN             96
-/* runtime fact (2026-11-12): the splice cave DID execute - the UI received
+/* runtime fact: the splice cave DID execute - the UI received
  * a resolved level=0 DTO, which can only come from sub_750 consuming the
  * unwrapped record - but the embedded klass check did not match, so the
  * swap never happened.  The cave therefore no longer swaps the object
@@ -383,8 +387,8 @@
 #define RN5_CNT_OFF              0xFF9D0UL /* converter activations        */
 #define RN5_MIS_OFF              0xFF9D8UL /* last non-UR klass at sub_750 */
 
-/* ---- 0.6 slot-hook: PLT redirect at the cache-fill funnels ---------- */
-/* Дополнение 7 (2026-11-16, IDB 13339): every managed call in
+/* ---- RETIRED slot-hook: PLT redirect at the cache-fill funnels ------ */
+/* Дополнение 7 (IDB 13339): every managed call in
  * TrophyAccessor goes through a lazy-PLT NID stub
  *   mov eax,<ticket>; vmovq xmm8,rax; lea rax,[bss slot];
  *   vmovq xmm9,rax; jmp [slot]
@@ -395,7 +399,43 @@
  * sites, so redirecting the slot is a one-point hook per record type:
  * the stub calls the original body, klass-checks the result and
  * field-copies the effective fake image over the fresh record BEFORE
- * the caller (and the cache, which stores the same object) sees it. */
+ * the caller (and the cache, which stores the same object) sees it.
+ *
+ * CRASH VERDICT + gate post-mortem: the first
+ * slot-hook build pointed the slot at stub code in the zero-fill tail
+ * past seg0 p_filesz (0x75CFE).  A dmap write does not dirty the leaf
+ * PTE, the kernel dropped the "clean" file page under game memory
+ * pressure and the re-fault read ZEROS - the first UserRecord fetch
+ * executed `add [rax],al` (rax=0): SIGSEGV, IP = TA+0x75D00 exactly.
+ *
+ * FINAL VERDICT (crash #16 + hooks=0 bisect): the slot
+ * redirect itself was the whole disease, in every generation - the
+ * file-backed stub (zero-refault), the same-page stubs (#15 kill in
+ * the TA unload window), the anon SH home (si_addr 0x810000400 =
+ * SH_HOME_UR_OFF, the published pointer dereferenced/fetched while the
+ * wire guarantee failed).  Publishing an engine VA into a .bss slot
+ * that ANY reader may follow at ANY moment - including kernel-context
+ * readers that cannot fault pages in - is unfixable by relocation:
+ * every new stub home only moved the fault address.  The entry-detour
+ * design removes the class: the slots keep the STOCK loader-written
+ * body VAs forever, and the hook becomes an in-image entry detour
+ * (jmp at the GetOrCreate body entry -> in-image pad stub: displaced
+ * prologue, counter inc, jmp back) - the exact pattern of the
+ * mf/mf2/NE seams, which have never produced a crash.  The wire
+ * placebo (kstuff remote mlock returned success for pre-load ISA
+ * guard ranges that could not exist yet) is recorded in
+ * ti_fake_mono.c host_wire_locked.
+ *
+ * CRASH #17 (kl-1795617009) killed the RX-tail cave
+ * too: si_addr = TA+0x75D0B = the inc opcode INSIDE the UR detour
+ * cave, rip = libkernel_sys+0x2A7C with r10=0x515ca11 (KEKCALL) and
+ * r11=0x203 (SYS_mlock) on a borrowed Thread Pool Worker running the
+ * trophy query path.  The zero-fill RX tail is a COLD page (real code
+ * ends at p_filesz 0x75CFE): its residency is guaranteed only by the
+ * wire, and a kernel memop touching it (the wire's own mlock among
+ * candidates) takes a proxied SIGSEGV under the worker's nonsleeping
+ * lock.  Verdict: engine CODE must not live in cold pages at all -
+ * same class as the slot publication, third generation. */
 #define TA_SLOT_UR               0x104E98UL /* qword: UserRecord GetOrCreate body  */
 #define TA_SLOT_TR               0x104F18UL /* qword: TitleRecord GetOrCreate body */
 #define TA_THUNK_UR              0x6AD38UL  /* nidf_0x6c3b8ad4 stub (mov eax,0x86AB) */
@@ -406,25 +446,74 @@
 #define TA_TEXT_HI               0x75C40UL
 /* SH block: DATA stays in the free gap between the RN5 slots (ends
  * 0xFFAA0) and the retired caves (0xFFC00) on the RW page; the stub
- * CODE moved into the RX tail of the .text mapping (2026-11-22
- * rebuild-proof X migration, see the merge-cave note above - the RW
- * page lost its kernel_mprotect X on every mapping rebuild and the
- * first stub fetch faulted = the SceShellUI SIGSEGVs).  The stubs
- * reach the data block rip-relative (disp32, both module-relative).
- * Block 0x60 @0xFFAA0, real-UR scratch 28B @0xFFBE0, capture flag
- * u32 @0xFFBFC; UR stub 115B @0x75D00, TR stub 99B @0x75D80. */
+ * CODE lives in the RX tail of the .text mapping.  History note: the
+ * RW page lost its kernel_mprotect X on every mapping rebuild and the
+ * first stub fetch faulted; the RX tail is the zero-fill region past
+ * seg0 p_filesz = 0x75CFE, and a dmap write does NOT dirty the leaf
+ * PTE - under memory pressure the page was dropped as a "clean" file
+ * page and re-faulted as ZEROS (four ShellUI SIGSEGVs in one day:
+ * tids 102166, 101580, 102140, 101300 - the last one 14 s after a
+ * full re-arm
+ * with the trophy app NEVER opened: the trigger is any first execution
+ * through the dropped page, not the trophy app itself).  Verdicts
+ * that killed the interim fixes: dirty-pinning the leaf PTE does not
+ * survive the drop path (the page daemon consults vm_page state, not
+ * leaf-PTE A|M), wd byte-restore cannot prevent the crash either
+ * (drop + re-fault + first-execute fits inside one 100 ms wd tick,
+ * and after a drop proc_read_dmap fails so the wd skips silently),
+ * and the COW-arm/privacy schemes died with the cave-home crashes.
+ * THE FIX is the wire: every hosting page is mlocked via the
+ * kstuff remote syscall BEFORE the first byte is written and stays
+ * wired for the host lifetime (the kstuff/ShadowMountPlus pattern).
+ * The stubs reach the data block rip-relative (disp32, both
+ * module-relative).  Block 0x60 @0xFFAA0. */
 #define SH_BLK_OFF               0xFFAA0UL
-#define SH_REAL_UR               0xFFBE0UL  /* 28B: real +0x18..+0x33 captured
-                                               * by the UR stub before the fake
-                                               * rep movsb (payload reads)     */
-#define SH_CAP_UR                0xFFBFCUL  /* u32: capture flag 0/1         */
-/* stub CODE (RX .text tail 0x75CFE..0x76000, page 0x75000) */
-#define TA_RX_CODE_PAGE          0x75000UL  /* wd watch page                */
-#define SH_UR_CODE_OFF           0x75D00UL  /* UserRecord stub (115B)       */
-#define SH_TR_CODE_OFF           0x75D80UL  /* TitleRecord stub (99B)       */
-/* RETIRED RW-page stub addresses (pre-2026-11-22 payloads): kept ONLY
- * so sh_try_locked can adopt a slot redirect left by an older engine
- * run on a live host and re-point it at the RX-tail stub. */
+#define SH_REAL_UR               0xFFBE0UL  /* 28B: legacy real-capture
+                                                 * stash of the RETIRED
+                                                 * slot wrapper; the
+                                                 * engine ZEROES it at arm
+                                                 * time and the cf walk
+                                                 * still drains a cap==1
+                                                 * leftover into real.json
+                                                 * (birth drain) - offsets
+                                                 * are load-bearing          */
+#define SH_CAP_UR                0xFFBFCUL  /* u32: legacy capture flag,
+                                                 * same role as above        */
+/* PADDING DETOUR - the stub lives in the alignment NOPs DIRECTLY
+ * in front of each GetOrCreate body, on the SAME hot page the body
+ * executes on (the funnels run there on every record creation, so the
+ * page is resident by definition; no wire needed, and mlock on a cold
+ * page - the crash-#17 kill - is gone entirely).  Crash-safety by
+ * construction: a clean drop refaults the page from the FILE, which
+ * restores pad AND entry to stock in one page-granular step - a
+ * consistent stock pair (the hook flaps until the wd re-arms), never
+ * zeros.  Layout (12B, S = body-12; the pad is file-backed and
+ * gate-checked live):
+ *   S+0: 55              displaced push rbp (the body's first byte)
+ *   S+1: FF 05 d32       inc dword [rip+d32] -> SH_CNT_* (rip base S+7)
+ *   S+7: E9 01 00 00 00  jmp orig+1 - the instruction ENDS exactly at
+ *                        the body, so rel32 is the constant +1
+ * entry (2B @body): EB F2 = jmp short S (rel8 -14; next-insn body+2,
+ *   target body+2-14 = body-12 = S for BOTH funnels - the 11.20 build
+ *   gives each body >= 12B of identical NOP fill: 66 66 66 2e 0f 1f 84
+ *   00 00 00 00 00, verified in the decrypted sprx @0x33034 and
+ *   @0x33BC4).  Torn-fetch safe: the only displaced instruction is the
+ *   1-byte push rbp, and a torn body[1] decodes benignly either way
+ *   (48 8b ec = mov rbp,rsp; F2 8b ec = repne-prefixed mov rbp,rsp). */
+#define SH_STUB_LEN              12UL    /* pad stub bytes                */
+#define SH_ENTRY_LEN             2UL     /* entry patch bytes (EB F2)     */
+/* RETIRED detour cave homes in the RX tail - kept as HEAL
+ * anchors only: a live stale entry E9 points here (sh_try restores the
+ * stock prologue from the cave and re-arms the pad stub), and a
+ * an older slot generation can still point a SLOT at these wrappers
+ * (healed to the stock body VA).  The mf/mf2 caves on the same page
+ * stay LIVE (they were never part of a crash). */
+#define TA_RX_CODE_PAGE          0x75000UL  /* report PTE probe page       */
+#define SH_UR_CODE_OFF           0x75D00UL  /* RETIRED: legacy UR cave     */
+#define SH_TR_CODE_OFF           0x75D80UL  /* RETIRED: legacy TR cave     */
+/* RETIRED RW-page stub addresses (pre-rework payloads): kept ONLY
+ * so sh_try_locked can HEAL a slot redirect left by an older engine
+ * run on a live host (slot -> stock body again, never engine code). */
 #define SH_UR_OFF                0xFFB00UL
 #define SH_TR_OFF                0xFFB78UL
 #define SH_EN_UR                 (SH_BLK_OFF + 0x00) /* u32: UR fake enable */
@@ -439,5 +528,35 @@
                                                      * (+0x18..+0x30)      */
 #define SH_FAKE_TR               (SH_BLK_OFF + 0x48) /* 5 x i32: pt gd sv br prog */
 #define SH_HID_TR                (SH_BLK_OFF + 0x5C) /* u32: Hidden byte value    */
+
+/* ---- CAVE HOME: retired, once revived (stub-only) ------------------- */
+/* The per-host anon RWX mapping crashed the host three times running
+ * (#9 NX-resident stubs, #10 clean-anon drop under the Target Manager's
+ * mdbg op-17 read, #11 dirty-pin falsified - the pinned home STILL
+ * dropped: fault addr 0x810000000 = the home base).  The wire rework
+ * moved all engine code back into the target's own image (RX tail / RW
+ * padding) and wires every hosting page with kstuff remote mlock
+ * instead - the kstuff/ShadowMountPlus pattern.
+ * A later step moved the SH stubs back OUT of the TA image (crash #15:
+ * a file-backed stub VA goes stale in the TA unload window and kills a
+ * borrowed host thread that dereferences the slot) - into the SH HOME
+ * above, i.e. the SAME anon mapping idea REVISITED WITH THE WIRE: all
+ * three cave-home-era crashes were pre-wire failure modes (no mlock,
+ * no fault-under-raised-prot ordering), and the home is wired + RWX
+ * before its first write now.  The mf/mf2/NE caves stay in-image.
+ * The constants below survive ONLY so the installers can HEAL the
+ * leftovers of a cave-home-era run still alive in the host: seams that
+ * point into the hint region are restored to stock and re-armed
+ * in-image, slots pointing there are re-pointed. */
+#define CAVE_HOME_HINT 0x00000810000000ULL /* the VA a cave-home-era home
+                                            * sat at (adopt/heal anchor)   */
+#define CAVE_HOME_LEN  0x2000UL            /* two pages: page 0 = TA code,  */
+                                           /* page 1 = NE tramp + body      */
+#define CH_D_SH_UR   0x0000UL /* UserRecord stub (0x78 emitted, 0x80 slot) */
+#define CH_D_SH_TR   0x0080UL /* TitleRecord stub (0x70 slot)              */
+#define CH_D_MF      0x0100UL /* merge cave (165B -> 0x100..0x1A5)         */
+#define CH_D_UR1     0x01C0UL /* single-tier cave (85B -> 0x1C0..0x215)    */
+#define CH_D_NE_T    0x1000UL /* NE trampoline (36B); body kept at +0x40    */
+#define CH_D_NE_BODY 0x1040UL /* so the baked lea disp 0x25 stays valid     */
 
 #endif /* FAKE_OFFSETS_H */
